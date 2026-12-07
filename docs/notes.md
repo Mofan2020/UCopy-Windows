@@ -2,39 +2,139 @@
 
 ## 现状速览
 
-- **是什么**：Windows 的 U 盘复制工具。复制文件 + 用一枚小圆点提示摄像头/麦克风
-  是否被别的程序占用 + 可选把文件同步到自建服务器。
-- **状态**：2026-10-31 起长期不维护，除非出严重问题。
-- **UI 硬规则**：除启动时右上角那枚 6px 小圆点及其变色外，**不得做任何主动性反馈**
-  ——不弹窗、不托盘通知、不主动弹日志。改 `device_indicator.py` 后必须
-  `python3 device_indicator.py --selftest`（48/48）与 `python3 .selftest.py` 双绿。
+- **是什么**：Windows 的 U 盘复制工具。复制文件 + 设置面板需要「认证 U 盘 + 右上角
+  不可见热区三击」才能打开 + 可选把文件同步到自建服务器。
+- **状态**：2026-12-07 恢复开发（仓库取消归档）。
+- **UI 硬规则**：右上角不显示任何内容（没有圆点、颜色、提示），只保留一片不可见点击区域；
+  除认证与设置窗口外，程序不做主动性反馈（不弹窗、不托盘通知、不主动弹日志）。
+- **测试**：`/usr/bin/python3 .selftest.py`（ServBay 的 Python 3.13 没编 `_tkinter`，
+  `.selftest.py` 要 mock tkinter 导入链，只有系统 Python 能跑）。
 
 ### 三块功能
 
 **复制**（`ucopy.py`）
 智能 diff：目标存在且大小相同、mtime 差在 1 秒容差内就跳过；目标里有而 U 盘里没有的
 文件**不删**。用 `os.replace` 做原子覆盖（Windows 上 `os.rename` 遇已存在的目标会抛
-`FileExistsError`）。每次复制前清掉上次中断留下的 `.ucopy` 临时文件。
+`FileExistsError`）。每次复制前清掉上次中断留下的 `.ucopy` 临时文件。U 盘认证文件
+`ucprotect.key` 不参与复制。
 
-**占用指示灯**（`device_indicator.py`）
-摄像头按 5 个 GUID 枚举（`GUID_DEVCLASS_CAMERA`、`GUID_DEVINTERFACE_VIDEO_DEVICE`、
-`KSCATEGORY_VIDEO_CAMERA`、`KSCATEGORY_CAPTURE`、`KSCATEGORY_VIDEO`），× 3 种共享模式
-× 2 种设备路径共 6 种打开策略；麦克风 waveIn 与 WASAPI 双源判定，任一为 True 即占用。
-探测失败返 `None`（未知）而不是 False——宁可漏检不误亮。
-1Hz 轮询，空闲自动降到 5s；未知状态期间绝不降频。
+**U 盘认证**（`ucprotect.py` + `ucopy_auth_ui.py`）
+实例状态含随机 `instance_id` / `instance_secret`，每只认证 U 盘一份
+`ucprotect.key`（instance_id + key_id + drive_id + HMAC-SHA256）。严格模式再校验
+卷 GUID/序列号。备份码 32 位 hex，只存 PBKDF2-SHA256 哈希。状态同时写进配置 + 家目录
+隐藏文件 + APPDATA + LOCALAPPDATA + PROGRAMDATA（可写时）+ 注册表，除配置外均用
+DPAPI 加密；任一位置存在就能恢复，删单个文件不解除认证。
 
 **远程模式**（`remote_client.py` + `ucopy_server/`）
 服务器是独立包，纯标准库（`http.server` + `sqlite3` + `ssl`），不引第三方依赖；
-PBKDF2-SHA256 × 200k 密码哈希，会话用 sha256 token。客户端密码**绝不存盘**，
-只留在会话里。启用远程模式要过强制确认弹窗，三项 checkbox 全部勾选才行。
-服务器在 macOS 上只支持 arm64（Python 3.13 + PyInstaller 6.x 无法交叉构建 x86_64）。
+PBKDF2-SHA256 × 200k 密码哈希，会话用 sha256 token。客户端只持 API key（DPAPI /
+Keychain / 机器绑定）。配置文件同步会剥掉 `security.*` 与整个 `ucprotect` 段。
+服务器支持 macOS arm64 与 Windows x64；Windows 没有 openssl 时自动以 HTTP 启动。
 
 ### 下面这些版本记录是逐版的
 
-v1.7.7 → v1.7.1 是远程模式这条线（最近修的几个坑）。v1.4.2 / v1.4.3 / v1.5.0
-在 [notes-history.md](notes-history.md)。
+v1.8.0 是本次恢复开发的内容。v1.7.7 → v1.7.1 是远程模式那条线；v1.4.2 / v1.4.3 /
+v1.5.0 在 [notes-history.md](notes-history.md)。
 
 ---
+
+## v1.8.0 — U 盘认证、移除隐私监控、服务器支持 Windows
+
+### 需求
+
+1. 删除摄像头/麦克风占用指示灯（隐私监控）。
+2. 删除右上角紫色圆点。设置面板改为：插入含 `ucprotect.key` 的 U 盘并通过本机校验后，
+   在右上角不可见区域连点三次打开，不再索取密码；密保问题作废。
+3. 严格模式：除密钥有效外，U 盘识别号也必须匹配。
+4. 首次启动 / 旧配置没有认证能力时，不索取密码，直接引导创建认证 U 盘；成功后丢弃
+   密码验证手段。
+5. 认证成功后可给其他已插入 U 盘安装认证（需同时插两只）。
+6. 全部认证丢失时用 32 位 hex 备份码解除认证并重设；备份码创建后只显示一次，
+   追加认证 U 盘不改变备份码。
+7. 配置文件要加固：删 `~/.ucopy_settings.json` 之类的操作不能让认证失效。
+
+### 认证模型
+
+- `create_instance()` 生成随机 32 字节 `instance_secret` 与 16 字节 `instance_id`。
+- `ucprotect.key` 是 JSON：`format / instance_id / key_id / drive_id / created_at /
+  proof`，`proof = HMAC-SHA256(instance_secret, canonical(fields))`。
+- 校验顺序：格式 → instance_id 属于本机 → key_id 在 `keys[]` 里（撤销 = 从列表删除）
+  → HMAC 一致 → 严格模式下 `drive_id` 与当前卷 GUID/序列号一致。
+- 备份码：`secrets.token_hex(16).upper()`，PBKDF2-SHA256 200k 次存哈希，比较用
+  `hmac.compare_digest`；输入时忽略空格、连字符与大小写。
+
+### 防删除
+
+`ucprotect.save_state_copies()` 写多个位置（配置段由调用方写）：
+
+```
+%USERPROFILE%\.ucopy_ucprotect.state
+%APPDATA%\UCopy\ucprotect.state
+%LOCALAPPDATA%\UCopy\ucprotect.state
+%PROGRAMDATA%\UCopy\ucprotect.state   （权限不足时跳过）
+HKCU\Software\Skyc8266\UCopy : ProtectState
+```
+
+非配置副本用 DPAPI 加密（`ucopy_credentials._win_dpapi_protect`，非 Windows 测试环境
+退回 zlib+base64）。启动时 `load_state()` 先读配置；配置缺失/损坏就按顺序读副本，
+找回来后重写全部副本并补回配置。配置文件写入用临时文件 + `os.replace`，写后设为隐藏
+（Windows `FILE_ATTRIBUTE_HIDDEN` / POSIX `0600`）。
+
+彻底解除只有两条路：备份码重置，或同时删除全部副本与注册表值。这是用户态程序的
+上限；不再提供「忘记认证」入口。
+
+### 界面
+
+- `HotCorner`：40×40 的置顶窗口，1% 不透明度（`-alpha 0.01`）——不能用
+  `-transparentcolor` 或 alpha=0，Windows 会把透明像素的鼠标事件穿透，三击永远收不到。
+  不创建 label/图片。三击间隔 1.2 s；`show_settings()` 才去扫 U 盘并校验。
+- 有效认证 → 直接 `SettingsWindow`；无认证 → `USBAuthSetupWindow`；有认证但无有效
+  U 盘 → `BackupUnlockWindow`（列出插入的盘与失败原因，可输入备份码重置）。
+- 设置面板「U 盘认证」：状态行、严格模式开关、为其他 U 盘安装认证、备份码重置。
+- 首次启动 / 旧配置：启动 500 ms 后自动弹创建引导，不索取密码；`get_config()` 读取时
+  直接丢弃旧 `security` 段。
+
+### 远程同步
+
+`remote_client.sanitize_config_for_remote()` 与 `ucopy_server/db.py::_redact()` 都整段
+丢弃 `ucprotect`。客户端 `pull_remote_config()` 用本地 `ucprotect` 覆盖拉回来的值，
+防止服务器配置把认证抹掉。
+
+### 服务器：Windows 支持与顺手优化
+
+- `cert.py`：`find_openssl()` 查 PATH + Windows 常见安装位置（Git for Windows /
+  OpenSSL-Win64 等）；找不到抛 `CertUnavailable`，`make_server()` 捕获后本次以 HTTP
+  启动并写 warning，不再 `sys.exit(1)`。
+- `server.py`：`_harden_console_utf8()`（Windows 控制台 UTF-8 + `errors=replace`）；
+  `_hard_exit()`（POSIX SIGKILL / Windows `os._exit`）替代 watchdog 里的
+  `signal.SIGKILL`；`/api/v1/launchd*` 在非 macOS 返回 unsupported；`/api/v1/system`
+  增加 `platform` 与 `autostart_supported`，Web GUI 在 Windows 隐藏 launchd 卡片。
+- Windows「应用并重启」：`detach.restart_windows()` 用 `cmd /c ping` 等 2 秒再启动一个
+  带 `--detach` 的新进程，旧进程随后 `os._exit`；否则 detach 启动的服务重启一次就消失。
+- `detach.is_pid_alive` 的 Win32 调用补齐 `argtypes/restype`（HANDLE 不声明会被截断）。
+- 修 `_shutdown` 死锁：信号处理函数在主线程里调 `httpd.shutdown()` 会等
+  `serve_forever` 退出而永久卡住（实测 SIGTERM 后进程不退）。改为后台线程调 shutdown。
+- CI：`build-server.yml` 改 matrix（macos-14 + windows-latest），Windows 用
+  `build_windows.ps1`，两个产物在同一个 release 里上传。
+
+### 测试
+
+- `.selftest.py`：删除密码/密保、圆点、指示灯相关断言；新增 U 盘认证核心（HMAC、
+  严格模式、备份码、追加 U 盘、实例隔离、真实写盘/读回）、冗余恢复（删配置 / 删一份
+  副本 / `clear_state`）、完整流程（保存设置不丢认证、旧 password 段被丢弃、损坏配置
+  仍能恢复）、热区三击计数、解锁分支（有效 U 盘 / 无认证 / 无有效 U 盘）、sanitize 剥
+  `ucprotect`、watchdog `_hard_exit`。全部通过。
+- 服务器真跑：源码模式 macOS HTTPS，`/api/v1/ping` 200，SIGTERM 后进程在 2 秒内退出。
+
+### 已知未修 / 未验
+
+- 真实 Windows 上的 U 盘枚举、DPAPI 副本、严格模式识别号未实测（本机是 macOS，
+  `.selftest.py` 只覆盖纯逻辑与文件层）。需要星在 Windows 上手动验证创建 / 登录 /
+  追加 U 盘 / 备份码重置。
+- Windows 服务器产物的 CI 构建与 smoke test 依赖 GitHub Actions，本次未在本机交叉构建。
+- 删除全部副本 + 注册表值仍可解除认证，用户态无法阻止；文档已明确。
+- `device_indicator.py` 已删除，历史版本仍可从 git 历史取回。
+
 
 ## v1.7.7 — 修复远程模式开关未生效导致无法上传
 

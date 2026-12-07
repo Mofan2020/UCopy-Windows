@@ -6,19 +6,16 @@
 ![Python](https://img.shields.io/badge/Python-3.11%2B-yellow.svg)
 ![License](https://img.shields.io/badge/License-MIT-yellow.svg)
 
-UCopy 是一个轻量级的 Windows 后台程序，当检测到 U 盘插入时，自动将 U 盘内文件复制到指定文件夹，并支持灵活的过滤规则。程序在屏幕右上角保留一个置顶的小圆点，不占用任务栏，也不需要系统托盘。
+UCopy 是一个轻量级的 Windows 后台程序，检测到 U 盘插入时自动把文件复制到指定文件夹，并支持灵活的过滤规则。程序没有任务栏图标，也不使用系统托盘；设置面板通过「认证 U 盘 + 右上角连点三次」打开。
 
-**注意**：本项目暂停开发
-
-**注意**：请谨慎使用本项目，未经他人允许私自复制/修改他人存储设备内文件属于违法行为。使用本项目造成的任何后果请自行承担，
-与本项目开发者无关。
+**注意**：请谨慎使用本项目，未经他人允许私自复制/修改他人存储设备内文件属于违法行为。使用本项目造成的任何后果请自行承担，与本项目开发者无关。
 
 ---
 
 ## 功能特性
 
 - **自动检测**：基于 Windows 设备消息，实时感知 U 盘插入，无需轮询。
-- **后台静默复制**：保持原有目录结构，在目标文件夹中创建 `<卷标>_<序列号>` 子目录进行复制。
+- **后台静默复制**：保持原有目录结构，在目标文件夹中创建 `<卷标>_<序列号>` 子目录。
 - **可配置规则**：
   - 目标目录必填
   - 可限制 U 盘总文件数 / 总大小，超出阈值整盘不复制
@@ -26,46 +23,74 @@ UCopy 是一个轻量级的 Windows 后台程序，当检测到 U 盘插入时�
   - 可设置目标磁盘剩余空间不足（MB）时不复制
   - 支持文件扩展名过滤（如 `.jpg,.png`）
   - 支持文件名正则过滤
-- **黑名单 / 白名单双模式**：二选一。黑名单模式下名单内的 U 盘不复制；白名单模式下只有名单内的 U 盘才复制。设置面板顶部可随时切换。
+- **黑名单 / 白名单双模式**：二选一。黑名单模式下名单内的 U 盘不复制；白名单模式下只有名单内的 U 盘才复制。
 - **开机自启动**（可选）：通过注册表实现，可随时开关。
-- **桌面悬浮小圆点**：屏幕右上角常驻一个置顶的紫色小圆点，**连续点击三次即可打开设置面板**，无需系统托盘。
-- **智能 diff 复制**：第二次插入同一 U 盘时，对每个目标文件按大小 + 修改时间比对；相同则跳过，不同则覆盖。不会删除目标里已有的其它文件。
-- **摄像头 / 麦克风占用指示灯**：小圆点颜色随设备占用实时变化——有程序在用摄像头显示**绿色**，只有麦克风在用显示**橙色**，都空闲显示**紫色**（类似 macOS 的隐私指示灯）。虚拟摄像头与虚拟麦克风驱动同样会被识别。
-- **设置面板密码保护**：首次使用强制设置登录密码 + 3 个密保问题；之后每次打开设置面板都需要输入密码。密码和密保答案均以 **SHA-256 + 随机盐** 哈希存储，不存明文。
+- **U 盘认证**：设置面板必须插着认证 U 盘才能打开；支持严格模式、多只认证 U 盘、一次性备份码。密码与密保问题已移除。
+- **智能 diff 复制**：第二次插入同一 U 盘时，按大小 + 修改时间比对；相同跳过，不同覆盖。不会删除目标里已有的其它文件。
 - **单文件打包**：可用 PyInstaller 打包成单个 EXE，无需 Python 环境。
-
-## 截图
-
-> 可自行补充设置界面和桌面小圆点的截图
 
 ## 安装与运行
 
 ### 方式一：直接运行 Python 脚本
 
-1. 确保已安装 Python 3.8 或更高版本。
-2. 安装依赖：
+```bash
+pip install pywin32
+python ucopy.py
+```
 
-   ```bash
-   pip install pywin32
-   ```
-
-3. 运行程序：
-
-   ```bash
-   python ucopy.py
-   ```
-
-首次运行会先弹出 **安全设置** 窗口，要求设置登录密码和 3 个密保问题（用于找回密码）。完成后再进入设置窗口，配置后点击"保存并隐藏"。此后程序只在右上角保留一个小圆点（默认紫色，摄像头或麦克风被占用时会变色），**连续点击三次小圆点**即可再次打开设置面板。
+首次启动会引导创建认证 U 盘：插入一只 U 盘，选严格模式（可选），点「创建认证 U 盘」。U 盘根目录会写入 `ucprotect.key`，随后显示一次 32 位备份码。创建完成后进入设置面板，配置目标目录并点「保存并隐藏」。
 
 ### 方式二：使用预打包的 EXE
 
-从 [Releases](https://github.com/Mofan2020/UCopy-Windows/releases) 页面下载 `UCopy.exe`，双击运行 EXE 即可（Windows 可能提示安全警告，允许即可）。
+从 [Releases](https://github.com/Mofan2020/UCopy-Windows/releases) 下载 `UCopy.exe`，双击运行即可。
 
-> 打包文件基于 AMD64 架构，如需 ARM 版本请自行打包。
+> 打包文件基于 AMD64 架构。当前版本为预发布，正式版要等实测确认。
+
+## 打开设置面板
+
+1. 插入认证 U 盘（根目录有本机认可的 `ucprotect.key`）。
+2. 把鼠标移到屏幕右上角，在约 40×40 像素的范围内连点三次（间隔不超过 1.2 秒）。
+
+右上角**不显示任何东西**：没有圆点、没有颜色、没有提示文字。没有有效认证 U 盘时，三击后会弹出备份码入口，而不是设置面板。
+
+## U 盘认证
+
+### 首次使用
+
+程序引导你选一只 U 盘创建认证。U 盘根目录写入的 `ucprotect.key` 只对本机有效，包含实例 ID、密钥 ID、U 盘识别号和 HMAC 签名，不含可用于解密的密钥。
+
+### 严格模式
+
+开启后，认证 U 盘必须与创建认证时的 U 盘识别号（卷 GUID，取不到时退回序列号）一致。把 `ucprotect.key` 复制到另一只 U 盘不会通过验证。重新格式化 U 盘会改变识别号，旧认证随即失效，需要重新安装认证。
+
+### 为其他 U 盘安装认证
+
+插入一只有效认证 U 盘，再插入目标 U 盘，在设置面板「U 盘认证」里点「为其他 U 盘安装认证」。安装不会改变备份码，也不会影响已有的认证 U 盘。
+
+### 备份码
+
+创建认证后显示一次，32 位十六进制，分为 8 位一组。它只保存 PBKDF2-SHA256 哈希，无法再查看第二次。认证 U 盘全部丢失时，在右上角三击、输入备份码，即可解除认证并重新设置；重设后会给出新的备份码。
+
+**备份码丢了、认证 U 盘也全丢了，就没有恢复手段。** 这是设计上的取舍：能绕过认证的后门同时也能被别人用来绕过认证。
+
+### 防删除
+
+认证状态同时保存在多处：
+
+- `%USERPROFILE%\.ucopy_settings.json` 的 `ucprotect` 段
+- `%USERPROFILE%\.ucopy_ucprotect.state`
+- `%APPDATA%\UCopy\ucprotect.state`
+- `%LOCALAPPDATA%\UCopy\ucprotect.state`
+- `%PROGRAMDATA%\UCopy\ucprotect.state`（可写时）
+- 注册表 `HKCU\Software\Skyc8266\UCopy` 的 `ProtectState`
+
+除配置文件外，副本都用 DPAPI 加密（绑定当前 Windows 用户）。删掉配置文件、删掉其中某一份副本，启动时都会从其余位置恢复并补回配置，认证不会因此解除。配置文件本身写入后设为隐藏，写入使用临时文件 + 原子替换。
+
+要彻底移除认证，只有两条路：输入备份码重置，或者同时删除上述全部位置（需要刻意操作）。程序不提供「忘记认证」按钮。
 
 ## 配置说明
 
-所有设置保存在 `%USERPROFILE%\.ucopy_settings.json` 中，可通过设置界面修改：
+所有设置保存在 `%USERPROFILE%\.ucopy_settings.json`：
 
 | 设置项 | 说明 |
 |--------|------|
@@ -78,79 +103,20 @@ UCopy 是一个轻量级的 Windows 后台程序，当检测到 U 盘插入时�
 | 文件名正则 | 符合正则表达式的文件才复制，空表示不过滤 |
 | 开机自动启动 | 勾选后写入注册表，随系统启动 |
 | 名单模式 | `blacklist` 黑名单模式 / `whitelist` 白名单模式，二选一 |
+| ucprotect | U 盘认证状态，不要在文件里手改 |
 
 ## U 盘名单（黑名单 / 白名单）
-
-程序只维护一份 U 盘名单，但**同一时刻只按其中一种模式工作**，在设置面板顶部的"工作模式"下拉框切换：
 
 | 模式 | 含义 | 名单内的 U 盘 | 名单外的 U 盘 |
 |------|------|----------------|----------------|
 | **黑名单模式**（默认） | 名单内的不复制 | 不复制 | 复制 |
 | **白名单模式** | 只有名单内的才复制 | 复制 | 不复制 |
 
-操作方式：选中断言列表里的 U 盘，点击"加入/移出黑名单"或"加入/移出白名单"即可切换。列表右侧会实时显示每个 U 盘当前的处理结果（`[在黑名单中]` / `[会复制]` / `[在白名单中]` / `[不复制]`）。
-
-> 切换到白名单模式后，**新插入的 U 盘默认不在白名单里，因此不会被复制**，需要手动加入白名单才会开始备份。
->
-> 从旧版本升级时，原黑名单中的 U 盘会自动按当前模式做语义转换，无需手动重新添加。
->
-> 切换模式**立即生效并自动保存**，不需要再点"保存并隐藏"。
-
-## 桌面小圆点
-
-程序不再使用系统托盘图标。启动后屏幕右上角会出现一个**置顶的小圆点**（直径 6 像素，带抗锯齿平滑边缘）：
-
-- **连续点击三次**小圆点 → 打开设置面板（需验证密码）
-- 小圆点无边框、背景透明，不影响其他窗口操作
-- 关闭设置面板后小圆点继续驻留，程序仍在后台监听 U 盘
-- 需要退出程序时，打开设置面板点击"退出程序"
-
-### 小圆点颜色含义（摄像头 / 麦克风指示灯）
-
-程序每 1 秒检测一次设备占用情况，小圆点颜色随之变化：
-
-| 颜色 | 含义 |
-|------|------|
-| 紫色 | 摄像头和麦克风都没有被使用 |
-| 绿色 | **有程序正在使用摄像头**（此时即使麦克风也在用，仍显示绿色） |
-| 橙色 | 摄像头没有在用，但**有程序正在使用麦克风** |
-
-判定规则：
-
-- 只要摄像头处于使用中，就一定是绿色，麦克风状态不影响
-- 摄像头停止使用、麦克风仍在使用时，会自动切成橙色，不会错误地回到紫色
-- 摄像头和麦克风都停止使用后，才恢复紫色
-- 识别范围是**系统里的全部摄像头设备和录音设备**，因此通过虚拟驱动接入的摄像头（例如 OBS Virtual Camera、ManyCam、VCAM）和虚拟麦克风（例如 VB-CABLE、VoiceMeeter）同样会被检测到。摄像头枚举会查询 5 类 GUID（系统设备类 + 设备接口 + KS 流类别 VIDEO/CAPTURE/VIDEO），覆盖物理摄像头与绝大多数虚拟驱动。
-- Windows 没有提供官方的"设备是否被占用"接口，程序采用独占方式尝试打开设备来推断占用。对每个摄像头接口路径尝试 6 种打开组合（独占 / 读写共享 / 仅读共享 × 原路径 / 设备路径），任一次返回「共享冲突 / 设备忙 / 访问被拒绝」时判定为占用。若某个驱动完全不尊重共享语义（始终返回成功），可能在该设备被占用时漏检（这类驱动属少数，仍采用「宁可漏检不误亮灯」的保守策略）。
-- 长时间空闲（连续两次空闲采样）后自动降低检测频率（默认从 1 秒降到 5 秒），检测到设备重新被占用时立刻恢复 1 秒检测，保证首次变化延迟仍是 1 秒以内。`indicator_slowdown` 可设为 `false` 关闭降频；`indicator_active_interval` / `indicator_idle_interval` 可分别调整两个频率（单位秒，写入 `~/.ucopy_settings.json`）
-- 若连续多次探测都失败（驱动或系统暂时异常），程序会在日志里写一条 warning 说明"无法判定占用状态"，指示灯保持紫色。失败期间不会降频，确保恢复正常后能立即反映最新状态
-
-## 安全设置
-
-为了防止他人随意修改你的备份规则，打开设置面板需要输入密码。首次使用会强制引导你完成以下两步配置：
-
-1. **登录密码**：至少 4 位，用于每次打开设置面板时的身份验证。密码连续错误 5 次会临时关闭设置面板，但 U 盘后台复制与右上角小圆点不受影响。
-2. **密保问题**：必须设置 3 个，每个问题可从预设题目中选择，也可自行输入。全部答对才能重置密码。
-
-### 存储方式
-
-- 密码与密保答案**永不以明文存储**，统一使用 **SHA-256 + 16 字节随机盐** 哈希后写入 `%USERPROFILE%\.ucopy_settings.json` 的 `security` 段。即使配置文件被他人读取，也无法反推出原文。
-- 密保答案在比较前会自动去除首尾空格并转为小写，因此不区分大小写。
-
-### 修改入口
-
-设置面板底部提供两个按钮：
-
-- **修改密码**：需输入当前密码，再设置新密码（至少 4 位，需二次确认）。
-- **修改密保**：需输入当前密码，再重新设置 3 个密保问题与答案。
-
-### 忘记密码？
-
-在登录窗口点击"忘记密码"，依次回答 3 个密保问题，全部答对后即可设置新密码。**请妥善保管你的密保答案**，这是唯一找回密码的途径。
+在设置面板切换模式后立即生效并自动保存。白名单模式下新插入的 U 盘默认不在名单里，因此不会被复制。从旧版本升级时，原黑名单中的 U 盘会按当前模式做语义转换。
 
 ## 目录结构示例
 
-假设目标目录为 `D:\Backup`，U 盘卷标 `MyDrive`，序列号 `1234ABCD`，复制后的文件结构如下：
+目标目录为 `D:\Backup`，U 盘卷标 `MyDrive`，序列号 `1234ABCD`：
 
 ```
 D:\Backup\MyDrive_1234ABCD\
@@ -163,226 +129,152 @@ D:\Backup\MyDrive_1234ABCD\
 
 ## 自行打包
 
-使用 PyInstaller 打包为单个 EXE：
-
 ```bash
-pip install pyinstaller
+pip install pyinstaller pywin32
 pyinstaller --onefile --windowed --name UCopy --icon assets/blank.ico ucopy.py
 ```
 
-生成的文件在 `dist\UCopy.exe`。`assets/blank.ico` 是一个**完全透明（全 0 像素）**的图标，用于避免 EXE 使用 PyInstaller 自带的默认图标。
+生成 `dist\UCopy.exe`。`assets/blank.ico` 是完全透明的图标，用于避免 EXE 使用 PyInstaller 默认图标。
 
-### 利用 GitHub Actions 自动构建
-
-仓库已包含 `.github/workflows/build.yml`，每次推送代码会自动在 AMD64 Windows 环境中构建，构建产物可在 Actions 页面下载。
+仓库包含 `.github/workflows/build.yml`，每次推送会在 Windows runner 上构建，tag 推送时生成预发布 Release。
 
 ## 常见问题
 
-**Q: 程序启动后没有界面？**  
-A: 正常现象。程序常驻后台，屏幕右上角有一个**紫色小圆点**，连续点击三次即可打开设置面板。首次启动会自动弹出安全设置窗口，要求设置密码与密保。
+**Q: 程序启动后没有界面？**
+A: 正常现象。程序常驻后台，右上角没有任何可见内容。插着认证 U 盘时，在右上角连点三次打开设置面板。
 
-**Q: 右上角的紫色小圆点不见了？**  
-A: 检查是否有其他置顶窗口盖住了它。程序启动后小圆点应固定在主屏幕右上角。若刚开机自启失败，注销重登或手动双击运行 `UCopy.exe` 即可。
+**Q: 三击右上角没反应？**
+A: 确认插入的是认证 U 盘，且没有开严格模式后用错 U 盘。没有有效认证时会出现备份码窗口，窗口里会列出插入的 U 盘及失败原因。
 
-**Q: 怎么退出 UCopy？**  
-A: 连续点击三次紫色小圆点打开设置面板，点击底部的"退出程序"。
+**Q: 怎么退出 UCopy？**
+A: 打开设置面板，点底部的「退出程序」。
 
-**Q: 复制的文件覆盖了原有文件？**  
-A: 不会无脑覆盖。每次插入 U 盘时，程序按「文件大小 + 修改时间」对目标里已存在的同名文件做 diff：相同则跳过（不再重写），不同才覆盖。目标里**有但 U 盘里没有的文件会保留**，不会清理。
+**Q: 复制的文件覆盖了原有文件？**
+A: 不会无脑覆盖。每次插入 U 盘时按「文件大小 + 修改时间」比对：相同跳过，不同才覆盖。目标里有但 U 盘里没有的文件会保留。
 
-**Q: 第二次插入同一个 U 盘还要全部重写一遍吗？**  
-A: 不需要。如果源文件的大小和修改时间与目标里已存在的副本一致（容差 1 秒，应对 FAT32 / U 盘控制器时间戳精度），程序会自动跳过。修改过的文件才会被覆盖复制。
+**Q: 开机自启无效？**
+A: 请以**非管理员**权限运行程序，注册表写入路径为 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`。
 
-**Q: 开机自启无效？**  
-A: 请以**非管理员**权限运行程序，注册表写入路径为 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`。若仍无效，可手动添加。
+**Q: 删掉配置文件后认证还在吗？**
+A: 还在。认证状态有多份冗余副本，删掉配置文件或其中一份副本都不会解除认证。要解除只能输入备份码，或手动删除所有副本与注册表值。
 
-**Q: 忘记登录密码怎么办？**  
-A: 在登录窗口点击"忘记密码"，依次正确回答 3 个密保问题后即可重置新密码。密保答案不区分大小写且自动去除首尾空格。**密保问题和密码同样重要，请务必牢记。**
+## UCopy Server
 
-**Q: 密码和密保答案是明文保存吗？**  
-A: 不是。所有敏感信息都以 **SHA-256 + 随机盐** 哈希后存入 `%USERPROFILE%\.ucopy_settings.json` 的 `security` 段，配置文件本身不包含明文密码。删除该文件后下次启动会重新要求设置密码与密保。
+服务器独立 Python 项目（纯标准库，可单文件打包），提供 HTTPS/HTTP + 多用户 + Web GUI，给 UCopy 客户端上传文件、同步配置。源码在 `ucopy_server/`。
 
-**Q: 输入了 5 次错误密码会怎样？**  
-A: 为防止暴力破解，连续 5 次密码错误后会**关闭设置面板**，但 U 盘后台复制功能与右上角小圆点不受影响，仍在正常运行。每次错误与触顶事件都会写入日志，需要时可再次点击三次小圆点重试。
+### 平台与产物
 
-## macOS 服务器（UCopy-Server）
+| 平台 | 产物 | HTTPS | 自启动托管 |
+|---|---|---|---|
+| macOS arm64 | `UCopy-Server-macos-arm64` | 系统自带 openssl | launchd |
+| Windows x64 | `UCopy-Server-Windows-x64.exe` | 需要 OpenSSL 或 Git for Windows；找不到时自动以 HTTP 启动并在日志里提示 | 无（用 `--detach` 后台运行） |
+| Linux | 源码运行 | 系统 openssl | 无 |
 
-服务器独立 Python 项目（可单文件打包），提供 HTTPS + 多用户 + Web GUI 给 UCopy 客户端上传文件 + 同步配置。源码在 `ucopy_server/`，单文件产物 `dist/UCopy-Server-macos-arm64`（仅 Apple Silicon M 系列）。
+Windows 上安装 [Git for Windows](https://git-scm.com/download/win)（自带 `openssl.exe`）或 OpenSSL 后，HTTPS 会自动可用；也可以用 `--disable-https` 明确走 HTTP（仅建议在内网使用）。
 
 ### 默认数据路径
 
-| 平台 | 默认数据目录 | 说明 |
-|---|---|---|
-| macOS / Linux | `~/UCopyServer/` | 自签证书、SQLite 数据库、上传文件都在这里 |
-| Windows | `%USERPROFILE%\UCopyServer\` | 同上 |
-
-数据目录内容：
-
-| 文件 | 用途 |
+| 平台 | 默认数据目录 |
 |---|---|
-| `server.json` | 监听端口、绑定地址、初始 admin 账号配置 |
-| `server.db` | SQLite：users / sessions / file_index |
-| `server.log` | `--detach` 模式下的日志输出（默认路径） |
-| `server.pid` | `--detach` 模式下的 PID 文件（默认路径） |
-| `cert.pem` / `key.pem` | 自签 HTTPS 证书（首次启动自动生成） |
-| `files/<username>/` | 该用户上传的文件（按用户名分目录） |
+| macOS / Linux | `~/UCopyServer/` |
+| Windows | `%USERPROFILE%\UCopyServer\` |
+
+目录内容：`server.json`（端口/绑定地址/admin 初始密码）、`server.db`（SQLite）、`server.log` / `server.pid`（`--detach` 模式）、`cert.pem` / `key.pem`（自签证书）、`files/<username>/`（上传文件）。
 
 ### 命令行参数
 
 ```bash
 UCopy-Server-macos-arm64 [选项]
+UCopy-Server-windows-x64.exe [选项]
 ```
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
-| `--port PORT` | 8443 | HTTPS 监听端口 |
-| `--bind-host HOST` | `::`（IPv6 双栈，自动接 IPv4 mapped） | 绑定地址；`0.0.0.0` 仅 IPv4；`127.0.0.1` 仅本机；具体 IPv6 如 `2409:8a1e:...` |
+| `--port PORT` | 8443 | 监听端口 |
+| `--bind-host HOST` | `::`（IPv6 双栈） | `0.0.0.0` 仅 IPv4；`127.0.0.1` 仅本机；具体 IPv6 直接写 |
 | `--data-dir DIR` | `~/UCopyServer/` | 数据目录 |
-| `--detach` | — | 后台运行：fork 出子进程后父进程退出，子进程继续服务；日志写到 `<data-dir>/server.log`；可关掉启动的终端 |
-| `--stop` | — | 停止 `--detach` 的后台进程（读 `server.pid` 发 SIGTERM，5 秒后升级 SIGKILL） |
-| `--log-file PATH` | `<data-dir>/server.log` | 自定义日志文件路径 |
-| `--pid-file PATH` | `<data-dir>/server.pid` | 自定义 PID 文件路径 |
-| `--init-only` | — | 只初始化（写自签证书 + admin 密码），不启动服务 |
-| `--print-admin-password` | — | 打印当前 admin 密码到终端（密码忘了时用） |
-| `--no-autostart` | — | 不注册 macOS launchd 自启动（首次启动默认会注册） |
+| `--detach` | — | 后台运行；macOS/Linux fork，Windows 用 DETACHED_PROCESS；日志写 `<data-dir>/server.log` |
+| `--stop` | — | 停止 `--detach` 的后台进程（macOS/Linux SIGTERM→SIGKILL；Windows taskkill） |
+| `--log-file PATH` | `<data-dir>/server.log` | 自定义日志路径 |
+| `--pid-file PATH` | `<data-dir>/server.pid` | 自定义 PID 文件 |
+| `--init-only` | — | 只初始化（证书 + admin 密码），不启动服务 |
+| `--print-admin-password` | — | 打印当前 admin 密码 |
+| `--no-autostart` | — | 不注册 macOS launchd 自启动 |
+| `--disable-https` | — | 强制 HTTP；持久化到 `server.json`，重启生效 |
 
-### 后台模式（推荐用法）
+### 后台运行
 
-**启动**（后台 + 关掉终端不影响）：
+macOS / Linux：
 
 ```bash
 ./UCopy-Server-macos-arm64 --data-dir ~/UCopyServer --detach
-# 输出：
-# [detached] PID=12345 正在后台运行；日志: /Users/you/UCopyServer/server.log
-# [detached] 停止: <exe> --data-dir /Users/you/UCopyServer --stop
-# [detached] 父进程退出，可关掉此终端
-```
-
-**关掉启动的 cmd / 终端窗口**——server 继续在后台跑。
-
-**查看日志**：
-
-```bash
-tail -f ~/UCopyServer/server.log
-```
-
-**停止**：
-
-```bash
 ./UCopy-Server-macos-arm64 --data-dir ~/UCopyServer --stop
-# 输出：
-# OK: PID 12345 已停止
 ```
 
-**注意事项**：
+Windows（PowerShell / cmd）：
 
-- `--detach` 模式下不会注册 macOS launchd 自启动（避免和 launchd 重复管理）
-- 重复 `--detach` 会检测到已有进程并报错（要先 `--stop`）
-- `server.pid` 文件残留但进程已死时，`--stop` 会自动清掉
-- macOS 上重启后 `--detach` 进程不会自动启动（要开机自启请用 `--install-launchd`，或在 `~/Library/LaunchAgents/com.skyc8266.ucopy-server.plist` 配 launchd）
-
-### 前台模式（开发调试用）
-
-```bash
-./UCopy-Server-macos-arm64 --data-dir ~/UCopyServer
+```powershell
+.\UCopy-Server-Windows-x64.exe --data-dir "$env:USERPROFILE\UCopyServer" --detach
+.\UCopy-Server-Windows-x64.exe --data-dir "$env:USERPROFILE\UCopyServer" --stop
 ```
 
-- 占用当前终端，看到 `[INFO] UCopy Server 启动: https://[::]:8443` 后服务就绪
-- `Ctrl+C` 停止
-- macOS 首次启动会自动注册 launchd 自启动（除非 `--no-autostart`）
+Windows 的 Web GUI「应用并重启」会在 2 秒后自动拉起新进程；macOS 由 launchd 接管重启。
 
-## 远程模式（v1.6.0）
+### 构建
 
-UCopy 可连接到一台远程服务器，把本地拷贝到的文件自动上传上去，并在多台机器之间同步配置。
-
-**v1.6.0 改用 API Key 认证**：服务器账号密码只在 Web GUI 里用（创建/管理 key），UCopy 客户端只持有 key。
-这样密码永不离开 Web GUI，key 可以随时吊销/重新生成而不影响账号。
-
-### 启用步骤
-
-1. 在远程服务器上启动 `ucopy_server`（独立 Python 程序，与 UCopy 主程序不打包在一起）：
-   ```
-   python3 ucopy_server/server.py
-   ```
-   首次启动会生成自签证书 + 初始管理员账号（密码随机，打印到终端）。支持 HTTPS（自签证书）、双栈监听（IPv4 + IPv6）、多用户、配额、launchd 自启动（macOS）、Web GUI。
-
-2. **在服务器 Web GUI 创建 API Key**（`https://服务器地址:8443/`）：
-   - 用服务器账号登录（admin 或普通 user）
-   - 找到「API Keys」卡片 → 填名称（例如「我的笔记本」）→ 点「创建」
-   - **立即复制**生成的 key（形如 `xxxxxxxx.yyyyyyyy`，含中间的点）。**只显示一次**，服务器只存 hash
-   - 同一个 key 只能被一台客户端同时使用；想给别人用就再建一个
-
-3. 在 UCopy 设置面板打开「远程模式」：
-   - 填写**服务器地址**（如 `https://[2609::1]:8443` 或 `https://example.com:8443`）
-   - 填写 **API Key**（粘贴第 2 步复制的完整 key）
-   - 填写**本机名称**（默认取机器名；服务器上会显示「使用中：<本机名称>」）
-   - 点「测试连接」→ 弹出「信任自签证书」对话框（显示证书指纹）→ 确认后存到 `~/.ucopy_trusted_servers.json`，以后不再提示
-
-4. 勾选「启用远程模式」→ 弹出三项强制确认（全部勾选才能启用）：
-   1. 我仅将本工具用于合法用途，因滥用产生的全部责任由我本人承担
-   2. 我没有受到欺骗或诱导而启用此模式
-   3. 我已确认服务器地址正确，且服务器有足够空间存储上传的文件
-
-   启用前 UCopy 会先验证一次连接。连不上会报错并把勾选框复位。
-
-5. 之后每次插入 U 盘复制完文件，UCopy 后台线程会自动把符合 `extensions / regex_pattern / max_single_file_mb` 过滤的文件上传到服务器。先按 sha256 比对，相同不重传。
-
-### Key 独占锁与心跳
-
-- 每个 key **同一时间只能被一台客户端使用**（独占锁）
-- 客户端每 **40 秒**发一次心跳；**2 分钟**没心跳 → 锁自动释放（对方可以接管）
-- 换机器/重装 UCopy → 新客户端用同一个 key 登录会**接管**连接，原客户端收到锁丢失提示
-- 要在服务器上主动把客户端踢下线：Web GUI「API Keys」列表 → 点「踢下线」
-- 删除 key：会立即断开使用该 key 的客户端
-
-### 服务器配置
-
-| 配置项 | 默认值 | 说明 |
-|---|---|---|
-| 端口 | 8443 | HTTPS 端口 |
-| 数据目录 | `~/UCopyServer/` | 用户文件 + SQLite + 自签证书 |
-| 初始管理员 | admin | 首次启动随机生成密码到终端 |
-| 配额 | 10GB/用户（admin 不限） | 超出返回 413 |
-| Key 锁超时 | 120 秒 | 无心跳多久后释放独占锁 |
-| Key 心跳间隔 | 40 秒 | 服务端建议值，客户端按此发心跳 |
-| launchd 自启动 | macOS 首次启动自动 | `~/Library/LaunchAgents/com.skyc8266.ucopy-server.plist` |
-
-### 安全说明
-
-- **服务器账号密码从不发给客户端**：客户端只用 API Key（`<token>.<secret>`）
-- **服务端 key 存储**：token 存 SHA-256 hash；secret 用 PBKDF2-SHA256（200k 次迭代，独立 salt）—— 数据库泄露也无法还原 key
-- **客户端 key 存储**（`ucopy_credentials.py`）：
-  - Windows：**DPAPI**（绑定当前 Windows 用户账户，其他用户/机器无法解密）
-  - macOS：**钥匙串 Keychain**
-  - Linux：机器绑定密钥（machine-id 派生）AES
-  - 都不支持时**拒绝保存**（不落明文），key 只在内存中使用
-- 客户端 → 服务端：HTTPS（自签证书，首次信任后按 fingerprint pinning 校验，避免 MITM）
-- 配置文件同步：密码、密保的 SHA-256 哈希**永不传输**（客户端 + 服务端双层剥除）
-
-### 协议契约
-
-完整 API 契约见 [`ucopy_server/PROTOCOL.md`](ucopy_server/PROTOCOL.md)。
-
-### macOS 单文件打包
-
-服务器代码可打包成 macOS 单文件可执行（无需 Python 环境）：
+macOS：
 
 ```bash
 bash build_macos.sh
 ```
 
-产物：`dist/UCopy-Server-macos-arm64`（约 9.5MB），`./UCopy-Server-macos-arm64 --help` 直接跑。
+Windows：
 
-**只支持 Apple Silicon（M 系列芯片）。** Intel Mac 不再支持 —— Python 3.13 + PyInstaller 6.x 无法在 M 系列机器上构建 x86_64 产物。Intel Mac 上想跑服务器只能直接用源码：`python3 ucopy_server/server.py`（需要 Python 3.9+）。
+```powershell
+powershell -ExecutionPolicy Bypass -File build_windows.ps1
+```
 
-CI 自动构建：推 tag（如 `v1.5.0`）会触发 `.github/workflows/build-server.yml`，在 macos-14（arm64）上构建，产物作为 `UCopy-Server-macos-arm64` 上传到 GitHub Release。
+CI：`.github/workflows/build-server.yml` 在 macos-14 与 windows-latest 上分别构建，tag 推送时两个产物一起上传到同一次 Release。
+
+## 远程模式
+
+UCopy 可连接远程服务器，把本地拷贝到的文件自动上传，并在多台机器之间同步配置。
+
+**认证方式为 API Key**：服务器账号密码只在 Web GUI 里用，客户端只持有 key。key 可以随时吊销。
+
+### 启用步骤
+
+1. 启动 `ucopy_server`（源码或单文件产物）。首次启动生成自签证书 + 初始管理员密码（打印到终端）。
+2. 在服务器 Web GUI 创建 API Key：`https://服务器地址:8443/` → 「API Keys」→ 创建 → 复制完整 key（只显示一次）。
+3. UCopy 设置面板「远程模式」：填服务器地址、API Key、本机名称 → 「测试连接」→ 首次连接确认证书指纹。
+4. 勾选「启用远程模式」，完成三项强制确认。启用前会先验证一次连接，失败会复位勾选框。
+5. 之后复制完成的文件会按 sha256 比对后自动上传。
+
+### Key 独占锁与心跳
+
+- 每个 key 同一时间只能被一台客户端使用
+- 客户端每 40 秒发一次心跳；2 分钟没心跳自动释放锁
+- 新客户端用同一个 key 登录会接管连接，原客户端收到锁丢失提示
+- Web GUI 可以「踢下线」或删除 key
+
+### 安全说明
+
+- 服务器账号密码从不发给客户端，客户端只用 API Key
+- 数据库只存 key 的 token hash 与 PBKDF2-SHA256（200k 次迭代）secret hash
+- 客户端 key 存储：Windows DPAPI；macOS Keychain；Linux machine-id 派生密钥；不支持时拒绝保存
+- HTTPS 自签证书，首次信任后按 fingerprint pinning 校验
+- 配置同步会剥除 `security.*` 与整个 `ucprotect` 段（U 盘认证状态绝不上传）
+- HTTP 明文模式首次启用会弹安全警告
+
+### 协议契约
+
+完整 API 契约见 [`ucopy_server/PROTOCOL.md`](ucopy_server/PROTOCOL.md)。
 
 ## 技术栈
 
 - Python 3.11+
 - `pywin32` – Windows API 调用
-- `tkinter` – GUI 设置界面与桌面悬浮小圆点
-- `ctypes` – 摄像头/麦克风占用检测（SetupAPI + winmm，无新增第三方依赖）
-- `hashlib` + `secrets` – 密码与密保答案的 SHA-256 加盐哈希
-- `http.server` + `sqlite3` + `ssl` (stdlib) – 远程模式配套服务器（不引第三方依赖）
+- `tkinter` – 设置界面与右上角点击区域
+- `hashlib` / `hmac` / `secrets` – U 盘认证与备份码
+- `http.server` + `sqlite3` + `ssl`（stdlib）– 远程模式服务器
 - `PyInstaller` – 打包
