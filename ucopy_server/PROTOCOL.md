@@ -86,11 +86,12 @@ Cookie: ucopy_session=...
 ```
 
 **脱敏**：服务端在响应前**剥除**以下键：
-- `security.password_hash`
-- `security.password_salt`
-- `security.qa`
+- `security.password_hash`（旧版本字段，已不再使用）
+- `security.password_salt`（旧版本字段，已不再使用）
+- `security.qa`（旧版本字段，已不再使用）
+- `ucprotect`（整段移除：U 盘认证状态里有实例密钥，只在客户端保存）
 
-剥除后 `security` 字段保留为 `{}`（客户端不会因此报错）。
+剥除后 `security` 字段保留为 `{}`（客户端不会因此报错），`ucprotect` 直接不出现。
 
 ### 3.2 推送
 
@@ -102,7 +103,7 @@ Content-Type: application/json
 {"config": { ...客户端本地配置... }}
 ```
 
-服务端**再次**剥除 `security.*`（双层防御，客户端上传前就剥一次），然后覆盖用户自己的配置记录。
+服务端**再次**剥除 `security.*` 与整个 `ucprotect`（双层防御，客户端上传前就剥一次），然后覆盖用户自己的配置记录。
 
 **返回**：
 

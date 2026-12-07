@@ -1,4 +1,4 @@
-name: Build macOS Server (PyInstaller onefile)
+name: Build UCopy Server
 
 on:
   push:
@@ -7,21 +7,27 @@ on:
     paths:
       - 'ucopy_server/**'
       - 'build_macos.sh'
+      - 'build_windows.ps1'
+      - 'release-notes.md'
       - '.github/workflows/build-server.yml'
   workflow_dispatch:
-    inputs:
-      version:
-        description: '要发布的版本号，例如 v1.5.0（留空则只构建不发版）'
-        required: false
-        type: string
 
 permissions:
   contents: write
 
 jobs:
   build:
-    # Apple Silicon only（M 系列芯片）。本项目不再支持 Intel Mac。
-    runs-on: macos-14
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            artifact: ucopy-server-macos-arm64
+            output: dist/UCopy-Server-macos-arm64
+          - os: windows-latest
+            artifact: ucopy-server-windows-x64
+            output: dist/UCopy-Server-windows-x64.exe
+    runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -36,13 +42,21 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install pyinstaller
 
-      - name: Build with PyInstaller
+      - name: Build (macOS arm64)
+        if: runner.os == 'macOS'
         run: bash build_macos.sh
 
-      - name: "Smoke test: --help"
+      - name: Build (Windows x64)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: powershell -ExecutionPolicy Bypass -File build_windows.ps1
+
+      - name: "Smoke test (macOS): --help"
+        if: runner.os == 'macOS'
         run: ./dist/UCopy-Server-macos-arm64 --help
 
-      - name: "Smoke test: 实跑 + /api/v1/ping"
+      - name: "Smoke test (macOS): 实跑 + /api/v1/ping"
+        if: runner.os == 'macOS'
         run: |
           set -e
           rm -rf /tmp/ucopy_ci_server
@@ -52,8 +66,7 @@ jobs:
               --bind-host 127.0.0.1 \
               --no-autostart &
           SERVER_PID=$!
-          # 等服务起来（首次启动要建 cert + DB）
-          for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+          for i in $(seq 1 20); do
               sleep 1
               if curl -sk https://127.0.0.1:18443/api/v1/ping 2>/dev/null | grep -q '"ok": true'; then
                   echo "[smoke] server up after ${i}s"
@@ -65,32 +78,54 @@ jobs:
           kill $SERVER_PID || true
           rm -rf /tmp/ucopy_ci_server
 
+      - name: "Smoke test (Windows): --help + /api/v1/ping"
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $exe = Join-Path $PWD "dist\UCopy-Server-windows-x64.exe"
+          & $exe --help | Out-Null
+          $dataDir = Join-Path $env:TEMP "ucopy_ci_server"
+          if (Test-Path $dataDir) { Remove-Item -Recurse -Force $dataDir }
+          $proc = Start-Process -FilePath $exe -ArgumentList @(
+            "--data-dir", $dataDir, "--port", "18443",
+            "--bind-host", "127.0.0.1", "--no-autostart", "--disable-https"
+          ) -PassThru
+          $ok = $false
+          for ($i = 0; $i -lt 20; $i++) {
+            Start-Sleep -Seconds 1
+            try {
+              $r = Invoke-RestMethod -Uri "http://127.0.0.1:18443/api/v1/ping" -TimeoutSec 2
+              if ($r.ok) { $ok = $true; Write-Host "[smoke] server up after $($i + 1)s"; break }
+            } catch {}
+          }
+          if (-not $ok) {
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            throw "server did not answer /api/v1/ping"
+          }
+          Invoke-RestMethod -Uri "http://127.0.0.1:18443/api/v1/ping" | ConvertTo-Json -Compress
+          Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+          Remove-Item -Recurse -Force $dataDir -ErrorAction SilentlyContinue
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ucopy-server-macos-arm64
-          path: dist/UCopy-Server-macos-arm64
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.output }}
 
   publish:
     needs: build
     if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: macos-14
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Download artifact
+      - name: Download artifacts
         uses: actions/download-artifact@v4
         with:
-          name: ucopy-server-macos-arm64
           path: dist
-
-      - name: Prepare asset
-        shell: bash
-        run: |
-          cp dist/UCopy-Server-macos-arm64 ./
-          chmod +x UCopy-Server-macos-arm64
-          ls -la
+          merge-multiple: true
 
       - name: Publish release (tag push)
         shell: bash
@@ -98,17 +133,22 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -e
-          # Windows workflow 会先 create release（带 UCopy.exe）；我们只 upload server。
-          # 如果 release 不存在（例如 Windows workflow 还未跑），fallback create。
+          ls -la dist
+          NOTES_ARGS=(--generate-notes)
+          if [ -f release-notes.md ]; then
+              NOTES_ARGS=(--notes-file release-notes.md)
+          fi
           if gh release view "${{ github.ref_name }}" >/dev/null 2>&1; then
-              echo "[publish] release 已存在，upload 追加 server"
+              echo "[publish] release 已存在，upload + 保持 prerelease"
+              gh release edit "${{ github.ref_name }}" --prerelease "${NOTES_ARGS[@]}"
           else
               echo "[publish] release 不存在，create + 设 prerelease"
               gh release create "${{ github.ref_name }}" \
-                  "UCopy-Server-macos-arm64#UCopy-Server-macos-arm64" \
-                  --title "UCopy Server -- ${{ github.ref_name }}" \
-                  --generate-notes --prerelease
+                  --title "UCopy -- ${{ github.ref_name }}" \
+                  --prerelease "${NOTES_ARGS[@]}"
           fi
-          gh release upload "${{ github.ref_name }}" UCopy-Server-macos-arm64 --clobber
-          echo "[publish] final assets:"
+          gh release upload "${{ github.ref_name }}" \
+              "dist/UCopy-Server-macos-arm64#UCopy-Server-macos-arm64" \
+              "dist/UCopy-Server-windows-x64.exe#UCopy-Server-windows-x64.exe" \
+              --clobber
           gh release view "${{ github.ref_name }}" --json assets --jq '.assets[] | .name'

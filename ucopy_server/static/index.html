@@ -328,7 +328,7 @@
       <div class="muted" id="users-msg" style="margin-top:10px"></div>
     </div>
 
-    <div class="card">
+    <div class="card" id="card-launchd">
       <h2>launchd 自启动</h2>
       <div id="launchd" class="muted">加载中…</div>
       <div class="row" style="margin-top:12px">
@@ -685,6 +685,11 @@
       $('launchd').innerHTML = '<span class="err">' + escapeHtml(data.error || '加载失败') + '</span>';
       return;
     }
+    if (data.supported === false) {
+      var card = $('card-launchd');
+      if (card) card.style.display = 'none';
+      return;
+    }
     var html = '<div class="row between"><div>平台：<b>' + escapeHtml(data.platform) + '</b></div>' +
       '<div>状态：<b class="' + (data.installed ? 'ok' : 'muted') + '">' +
       (data.installed ? '已安装' : '未安装') + '</b></div></div>' +
@@ -719,6 +724,11 @@
     var managed = data.managed_by_launchd
       ? '（launchd 管理）'
       : (data.managed_by_launchd === false ? '（未受 launchd 管控）' : '');
+    if (!data.autostart_supported) {
+      managed = '';
+      var card = $('card-launchd');
+      if (card) card.style.display = 'none';
+    }
     $('system-status').innerHTML =
       '<div class="row between"><div>当前协议：<b>' + schemeBadge + '</b></div>' +
       '<div>端口：<b>' + escapeHtml(String(data.port)) + '</b></div></div>' +

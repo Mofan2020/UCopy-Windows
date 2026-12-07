@@ -64,8 +64,17 @@ def is_pid_alive(pid: int) -> bool:
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
         STILL_ACTIVE = 259
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        # 句柄参数必须声明 argtypes：否则 64 位句柄会被当成 C int 截断
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL,
+                                         wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetExitCodeProcess.argtypes = [
+            wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
         h = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-        if h == 0:
+        if not h:
             return False
         try:
             exit_code = wintypes.DWORD()
@@ -252,6 +261,41 @@ def _daemonize_windows(log_file: str, pid_file: str) -> int:
         # 启动失败写到 stderr
         print(f"[detach] 启动后台进程失败: {e}", file=sys.stderr)
         return -1
+
+
+def restart_windows(log_file: str, pid_file: str, delay: float = 2.0) -> bool:
+    """Windows 重启：延迟启动一个新的 detached 进程，然后调用方退出旧进程。
+
+    旧进程退出前端口还没释放，所以用 ping 等 delay 秒再拉起。
+    新进程带 --detach，自己再脱离控制台、写 PID 文件，--stop 仍然可用。
+    """
+    if sys.platform != "win32":
+        return False
+    import subprocess
+
+    args = [a for a in sys.argv if a != "--detach"]
+    args.append("--detach")
+    if "--log-file" not in args:
+        args.extend(["--log-file", log_file])
+    if "--pid-file" not in args:
+        args.extend(["--pid-file", pid_file])
+    cmdline = subprocess.list2cmdline(args)
+    os.makedirs(os.path.dirname(log_file) or ".", exist_ok=True)
+    inner = f'ping -n {max(2, int(delay) + 1)} 127.0.0.1 >nul & {cmdline}'
+    creationflags = 0x00000008 | 0x08000000 | 0x00000200  # DETACHED|NO_WINDOW|NEW_GROUP
+    try:
+        subprocess.Popen(
+            ["cmd", "/c", inner],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=creationflags,
+            close_fds=True,
+        )
+        return True
+    except Exception as e:
+        print(f"[restart] 拉起新进程失败: {e}", file=sys.stderr)
+        return False
 
 
 # ---------- 公共入口 ----------

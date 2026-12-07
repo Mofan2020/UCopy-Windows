@@ -4,9 +4,8 @@ ucopy-server/cert.py
 
 自签证书生成（首次启动时）。
 
-调用系统 openssl（macOS / Linux 自带）。Windows 下需要先装 openssl 或换实现 —— 本项目
-服务器目标平台是 macOS / Linux（Web GUI + launchd 自启动都是 macOS 专属，但 Linux 上也
-能正常跑，只是 launchd 那段是 no-op）。
+调用系统 openssl（macOS / Linux 自带）。Windows 上通常没有，找不到时
+`ensure_cert` 抛 CertUnavailable，由 server 回退到 HTTP 并在日志里提示。
 
 证书：
     - RSA 2048
@@ -27,6 +26,34 @@ import shutil
 import socket
 import subprocess
 import sys
+
+
+class CertUnavailable(RuntimeError):
+    """当前机器没有 openssl，无法生成自签证书。"""
+
+
+def find_openssl() -> str | None:
+    """找 openssl：PATH 优先，Windows 再看常见安装位置。"""
+    found = shutil.which("openssl")
+    if found:
+        return found
+    if sys.platform == "win32":
+        candidates = [
+            r"C:\Program Files\Git\usr\bin\openssl.exe",
+            r"C:\Program Files\Git\mingw64\bin\openssl.exe",
+            r"C:\Program Files\OpenSSL-Win64\bin\openssl.exe",
+            r"C:\Program Files (x86)\OpenSSL-Win32\bin\openssl.exe",
+            r"C:\OpenSSL-Win64\bin\openssl.exe",
+            r"C:\OpenSSL-Win32\bin\openssl.exe",
+        ]
+        for path in candidates:
+            if os.path.isfile(path):
+                return path
+    return None
+
+
+def is_available() -> bool:
+    return find_openssl() is not None
 
 
 def detect_local_ips() -> list:
@@ -70,31 +97,34 @@ def ensure_cert(data_dir: str, extra_san_ips=None) -> tuple:
 
     if os.path.exists(cert_path) and os.path.exists(key_path):
         # 检查过期（7 天内过期则续签）
-            # openssl x509 -enddate 解析
-            try:
-                out = subprocess.check_output(
-                    ["openssl", "x509", "-enddate", "-noout",
-                     "-in", cert_path],
-                    stderr=subprocess.DEVNULL,
-                ).decode().strip()
-                # 格式: notAfter=Oct 15 12:00:00 2026 GMT
-                date_str = out.split("=", 1)[1]
-                end = datetime.datetime.strptime(
-                    date_str, "%b %d %H:%M:%S %Y %Z"
-                ).replace(tzinfo=datetime.timezone.utc)
-                now = datetime.datetime.now(datetime.timezone.utc)
-                if end - now > datetime.timedelta(days=7):
-                    return cert_path, key_path
-                # 否则续签
-            except Exception:
-                # openssl 不可用 / 解析失败 → 跳过检查，假定现证书可用
+        # openssl x509 -enddate 解析
+        openssl = find_openssl()
+        if not openssl:
+            # 没有 openssl 也读不了有效期；证书文件在就直接用
+            return cert_path, key_path
+        try:
+            out = subprocess.check_output(
+                [openssl, "x509", "-enddate", "-noout", "-in", cert_path],
+                stderr=subprocess.DEVNULL,
+            ).decode(errors="replace").strip()
+            # 格式: notAfter=Oct 15 12:00:00 2026 GMT
+            date_str = out.split("=", 1)[1]
+            end = datetime.datetime.strptime(
+                date_str, "%b %d %H:%M:%S %Y %Z"
+            ).replace(tzinfo=datetime.timezone.utc)
+            now = datetime.datetime.now(datetime.timezone.utc)
+            if end - now > datetime.timedelta(days=7):
                 return cert_path, key_path
+            # 否则续签
+        except Exception:
+            # openssl 解析失败 → 跳过检查，假定现证书可用
+            return cert_path, key_path
 
-    openssl = shutil.which("openssl")
+    openssl = find_openssl()
     if not openssl:
-        print("错误：找不到 openssl，无法生成自签证书", file=sys.stderr)
-        print("  macOS 自带；Linux 大多数发行版自带；Windows 请装 Git for Windows", file=sys.stderr)
-        sys.exit(1)
+        raise CertUnavailable(
+            "找不到 openssl，无法生成自签证书。Windows 可安装 OpenSSL 或 "
+            "Git for Windows，也可以用 --disable-https 走 HTTP。")
 
     san_entries = ["DNS:localhost", "IP:127.0.0.1"]
     local_ips = detect_local_ips()
@@ -119,6 +149,5 @@ def ensure_cert(data_dir: str, extra_san_ips=None) -> tuple:
         subprocess.check_call(cmd, stdout=subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL)
     except subprocess.CalledProcessError as e:
-        print(f"[证书] openssl 失败: {e}", file=sys.stderr)
-        sys.exit(1)
+        raise CertUnavailable(f"openssl 生成证书失败: {e}") from e
     return cert_path, key_path

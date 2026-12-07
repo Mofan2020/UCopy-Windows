@@ -37,7 +37,7 @@ jobs:
 
       - name: Build with PyInstaller
         run: |
-          pyinstaller --onefile --windowed --name UCopy --icon assets/blank.ico ucopy.py
+          pyinstaller --onefile --windowed --name UCopy --icon assets/blank.ico --hidden-import ucopy_auth_ui --hidden-import ucprotect ucopy.py
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -59,17 +59,21 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          NOTES_ARGS=(--generate-notes)
+          if [ -f release-notes.md ]; then
+              NOTES_ARGS=(--notes-file release-notes.md)
+          fi
           if gh release view "${{ github.ref_name }}" >/dev/null 2>&1; then
               echo "[publish] release 已存在，upload + 改 prerelease"
               cp "dist/UCopy.exe" "UCopy.exe"
               gh release upload "${{ github.ref_name }}" "UCopy.exe" --clobber
-              gh release edit "${{ github.ref_name }}" --prerelease
+              gh release edit "${{ github.ref_name }}" --prerelease "${NOTES_ARGS[@]}"
           else
               echo "[publish] release 不存在，create + 设 prerelease"
               gh release create "${{ github.ref_name }}" \
                   "dist/UCopy.exe#UCopy.exe" \
                   --title "UCopy for Windows - ${{ github.ref_name }}" \
-                  --generate-notes --prerelease
+                  --prerelease "${NOTES_ARGS[@]}"
           fi
 
       # ---------- 手动触发并指定版本号时发 Release ----------

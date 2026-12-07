@@ -898,9 +898,10 @@ class UCRequestHandler(BaseHTTPRequestHandler):
         return self._json(200, {
             "ok": True,
             "platform": _platform(),
-            "installed": launchd.is_installed(),
-            "status": launchd.get_status(),
-            "plist_path": launchd.plist_path(),
+            "supported": sys.platform == "darwin",
+            "installed": launchd.is_installed() if sys.platform == "darwin" else False,
+            "status": launchd.get_status() if sys.platform == "darwin" else "unsupported",
+            "plist_path": launchd.plist_path() if sys.platform == "darwin" else "",
         })
 
     def _api_launchd_install(self):
@@ -909,6 +910,10 @@ class UCRequestHandler(BaseHTTPRequestHandler):
             return self._err(401, "unauthenticated", "未登录")
         if user is False:
             return self._err(403, "forbidden", "需要 admin")
+        if sys.platform != "darwin":
+            return self._err(400, "unsupported",
+                             "自启动托管只在 macOS 上可用。"
+                             "Windows 请用 --detach 启动，或把程序加入任务计划。")
         if launchd.is_installed():
             return self._err(409, "already_installed", "已经安装过")
         # 拼出自启动命令：复用当前 python + 当前 server.py 路径
@@ -942,6 +947,8 @@ class UCRequestHandler(BaseHTTPRequestHandler):
             return self._err(401, "unauthenticated", "未登录")
         if user is False:
             return self._err(403, "forbidden", "需要 admin")
+        if sys.platform != "darwin":
+            return self._err(400, "unsupported", "自启动托管只在 macOS 上可用")
         ok = launchd.uninstall()
         return self._json(200, {"ok": ok,
                                 "installed": launchd.is_installed(),
@@ -955,6 +962,8 @@ class UCRequestHandler(BaseHTTPRequestHandler):
             return self._err(401, "unauthenticated", "未登录")
         return self._json(200, {
             "ok": True,
+            "platform": _platform(),
+            "autostart_supported": sys.platform == "darwin",
             "scheme": "http" if CFG.get("disable_https") else "https",
             "disable_https": bool(CFG.get("disable_https")),
             "port": int(CFG.get("port") or 8443),
@@ -1057,6 +1066,26 @@ class UCRequestHandler(BaseHTTPRequestHandler):
                 return
             except Exception as e:
                 LOG.warning(f"[system] launchctl kickstart 失败: {e}，回退到 os._exit")
+        # Windows：没有 launchd，也没有外部 supervisor，重启要做成
+        # 「延迟启动一个新的 detached 进程 + 自己退出」，否则 --detach 启动的
+        # 服务重启一次就没了。
+        if sys.platform == "win32":
+            try:
+                from ucopy_server import detach as _detach
+            except ImportError:
+                import detach as _detach  # type: ignore
+            data_dir = (CFG or {}).get("data_dir") or os.path.join(
+                os.path.expanduser("~"), "UCopyServer")
+            log_file = os.path.join(data_dir, "server.log")
+            pid_file = os.path.join(data_dir, "server.pid")
+            if _detach.restart_windows(log_file, pid_file):
+                LOG.info("[system] Windows：已在 2 秒后拉起新进程，旧进程退出")
+            else:
+                LOG.warning("[system] Windows：拉起新进程失败，服务将停止，请手动启动")
+            import threading as _t
+            _t.Timer(0.3, lambda: os._exit(0)).start()
+            return
+
         # 非 launchd 启动的进程：直接 _exit
         LOG.info(f"[system] 收到 restart 请求，进程立即退出"
                  f"（launchd 启动={launched_by_launchd}；依赖外部 --detach / 手动重启）")
@@ -1183,13 +1212,49 @@ def _platform():
     return _p.system()
 
 
+def _harden_console_utf8():
+    """Windows 控制台按 UTF-8 输出，避免中文/符号触发 UnicodeEncodeError。"""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        ctypes.windll.kernel32.SetConsoleOutputCP(65001)
+        ctypes.windll.kernel32.SetConsoleCP(65001)
+    except Exception:
+        pass
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
+def _hard_exit():
+    """立即结束进程，让内核回收所有 fd（含 sqlite 句柄）。
+
+    POSIX 用 SIGKILL；Windows 没有 SIGKILL，用 os._exit 立即终止。
+    """
+    if sys.platform == "win32":
+        os._exit(1)
+    os.kill(os.getpid(), signal.SIGKILL)
+
+
 # ---------- main ----------
 def make_server(cfg: dict, httpd):
-    """wrap httpd with TLS（基于已有 ctx）。v1.7.0: cfg['disable_https']=True 时不加载 TLS。"""
+    """wrap httpd with TLS（基于已有 ctx）。v1.7.0: cfg['disable_https']=True 时不加载 TLS。
+
+    Windows 上没有 openssl 时自动退回 HTTP，并在日志里说明原因。
+    """
     if cfg.get("disable_https"):
         # HTTP 模式：不加载证书，不 wrap socket
         return httpd
-    cert_path, key_path = cert.ensure_cert(cfg["data_dir"])
+    try:
+        cert_path, key_path = cert.ensure_cert(cfg["data_dir"])
+    except cert.CertUnavailable as e:
+        LOG.warning(f"[证书] {e}")
+        LOG.warning("[证书] 本次以 HTTP 启动；装好 OpenSSL 后重启即可恢复 HTTPS")
+        cfg["disable_https"] = True
+        return httpd
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.load_cert_chain(cert_path, key_path)
@@ -1250,6 +1315,7 @@ class ThreadingHTTPSServer(ThreadingHTTPServer):
 
 def run():
     """CLI 入口。"""
+    _harden_console_utf8()
     logging.basicConfig(
         level=logging.DEBUG,
         format="%(asctime)s [%(levelname)s] %(message)s",
@@ -1458,7 +1524,7 @@ def run():
                             LOG.error("[watchdog] 三次连续失败，SIGKILL 自杀让 supervisor 重启")
                             # 不做优雅关闭：_shutdown 可能卡在 serve_forever，
                             # 进程留着就会继续占着已损坏的 db fd。
-                            os.kill(os.getpid(), signal.SIGKILL)
+                            _hard_exit()
                             return
                     else:
                         if fail_streak > 0:
@@ -1470,7 +1536,7 @@ def run():
                     if fail_streak >= 3:
                         LOG.error("[watchdog] 三次连续异常，SIGKILL 自杀让 supervisor 重启")
                         try:
-                            os.kill(os.getpid(), signal.SIGKILL)
+                            _hard_exit()
                         except Exception:
                             pass
                         return
@@ -1490,8 +1556,11 @@ def run():
         if _db_watchdog_state.get("stop_event") is not None:
             _db_watchdog_state["stop_event"].set()
         LOG.info("收到退出信号，正在关闭...")
-        ThreadingHTTPServer.shutdown(httpd)
-        sys.exit(0)
+        # shutdown() 会阻塞等 serve_forever 主循环退出；信号处理函数本身
+        # 就跑在主线程里，直接调用会死锁（进程停不下来）。放后台线程调。
+        import threading as _t
+        _t.Thread(target=httpd.shutdown, name="ucopy-shutdown",
+                  daemon=True).start()
     signal.signal(signal.SIGINT, _shutdown)
     signal.signal(signal.SIGTERM, _shutdown)
     try:
