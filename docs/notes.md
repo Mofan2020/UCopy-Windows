@@ -33,8 +33,42 @@ Keychain / 机器绑定）。配置文件同步会剥掉 `security.*` 与整个 
 
 ### 下面这些版本记录是逐版的
 
-v1.8.0 是本次恢复开发的内容。v1.7.7 → v1.7.1 是远程模式那条线；v1.4.2 / v1.4.3 /
-v1.5.0 在 [notes-history.md](notes-history.md)。
+v1.8.1 只修发布流水线（macOS runner 标签过期、Windows 构建脚本）。v1.8.0 是本次恢复
+开发的内容。v1.7.7 → v1.7.1 是远程模式那条线；v1.4.2 / v1.4.3 / v1.5.0 在
+[notes-history.md](notes-history.md)。
+
+---
+
+## v1.8.1 — 修复发布流水线，补齐 v1.8.0 缺失的服务器产物
+
+### 症状
+
+v1.8.0 的 release 里只有 `UCopy.exe`，`UCopy-Server-macos-arm64` 与
+`UCopy-Server-Windows-x64.exe` 都没有上传。
+
+### 根因
+
+1. `macos-14` runner 标签已被 GitHub 下线（runner-images 现在只列 macOS 15 / 26）。
+   任务创建后立即 `cancelled`，`runner_name` 为空、没有任何 step 执行。
+2. `build_windows.ps1` 在 runner 上 `$bin` 为 null，`Move-Item` 报参数为空。
+   同样代码在本机无法用 pwsh 复现（本机没装 PowerShell）。
+
+### 改动
+
+- `build-server.yml` 的 macOS matrix 改为 `macos-15`。
+- Windows 构建改用 `build_windows.py`：subprocess 调 PyInstaller，路径用
+  `os.path.join`，产物存在性自己断言；不再依赖 PowerShell 变量/续行行为。
+- `release-notes.md` 版本更新为 v1.8.1，并注明 v1.8.0 服务器产物缺失。
+
+### 验证
+
+- workflow_dispatch 在 main 上跑通 Windows job：构建 + `--help` + HTTP `/api/v1/ping`。
+- macOS job 上一次成功是 v1.8.1 tag 触发的构建（见 CI）。
+
+### 不动的边界
+
+- v1.8.0 的 release 保留，不删除；用户统一使用 v1.8.1。
+- 客户端代码与服务器运行代码未改，只改构建脚本与 CI。
 
 ---
 
@@ -114,7 +148,7 @@ HKCU\Software\Skyc8266\UCopy : ProtectState
 - `detach.is_pid_alive` 的 Win32 调用补齐 `argtypes/restype`（HANDLE 不声明会被截断）。
 - 修 `_shutdown` 死锁：信号处理函数在主线程里调 `httpd.shutdown()` 会等
   `serve_forever` 退出而永久卡住（实测 SIGTERM 后进程不退）。改为后台线程调 shutdown。
-- CI：`build-server.yml` 改 matrix（macos-14 + windows-latest），Windows 用
+- CI：`build-server.yml` 改 matrix（macos-15 + windows-latest），Windows 用
   `build_windows.py`，两个产物在同一个 release 里上传。
 
 ### 测试

@@ -21,7 +21,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-15
             artifact: ucopy-server-macos-arm64
             output: dist/UCopy-Server-macos-arm64
           - os: windows-latest
