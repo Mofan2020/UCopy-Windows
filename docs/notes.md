@@ -115,7 +115,7 @@ HKCU\Software\Skyc8266\UCopy : ProtectState
 - 修 `_shutdown` 死锁：信号处理函数在主线程里调 `httpd.shutdown()` 会等
   `serve_forever` 退出而永久卡住（实测 SIGTERM 后进程不退）。改为后台线程调 shutdown。
 - CI：`build-server.yml` 改 matrix（macos-14 + windows-latest），Windows 用
-  `build_windows.ps1`，两个产物在同一个 release 里上传。
+  `build_windows.py`，两个产物在同一个 release 里上传。
 
 ### 测试
 

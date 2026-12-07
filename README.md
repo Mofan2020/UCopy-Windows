@@ -158,7 +158,7 @@ Install [Git for Windows](https://git-scm.com/download/win) (ships `openssl.exe`
 
 ```sh
 bash build_macos.sh                                        # macOS arm64
-powershell -ExecutionPolicy Bypass -File build_windows.ps1  # Windows x64
+python build_windows.py  # Windows x64
 ```
 
 `.github/workflows/build-server.yml` builds both platforms and uploads both artifacts to the same release on tag push.

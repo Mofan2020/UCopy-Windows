@@ -7,7 +7,7 @@ on:
     paths:
       - 'ucopy_server/**'
       - 'build_macos.sh'
-      - 'build_windows.ps1'
+      - 'build_windows.py'
       - 'release-notes.md'
       - '.github/workflows/build-server.yml'
   workflow_dispatch:
@@ -48,8 +48,7 @@ jobs:
 
       - name: Build (Windows x64)
         if: runner.os == 'Windows'
-        shell: powershell
-        run: powershell -ExecutionPolicy Bypass -File build_windows.ps1
+        run: python build_windows.py
 
       - name: "Smoke test (macOS): --help"
         if: runner.os == 'macOS'

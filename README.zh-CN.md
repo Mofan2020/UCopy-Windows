@@ -231,7 +231,7 @@ bash build_macos.sh
 Windows：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File build_windows.ps1
+python build_windows.py
 ```
 
 CI：`.github/workflows/build-server.yml` 在 macos-14 与 windows-latest 上分别构建，tag 推送时两个产物一起上传到同一次 Release。
