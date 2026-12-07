@@ -10,9 +10,6 @@ import threading
 import queue
 import logging
 import logging.handlers
-import zlib
-import struct
-import base64
 from copy import deepcopy
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -24,7 +21,7 @@ import win32gui
 import win32gui_struct
 import pythoncom
 
-import device_indicator
+import ucprotect
 remote_client = None
 REMOTE_CLIENT_AVAILABLE = False
 try:
@@ -36,18 +33,6 @@ except ImportError:
 
 # ---------- 全局配置 ----------
 CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".ucopy_settings.json")
-
-# 预设密保问题（用户可从中选择，也可保留自填入口）
-SECURITY_QUESTIONS = [
-    "您的小学校名是？",
-    "您母亲的姓名是？",
-    "您出生地的城市名是？",
-    "您第一只宠物的名字是？",
-    "您最喜欢的电影是？",
-    "您小学最好朋友的名字是？",
-    "您初中班主任的姓名是？",
-    "您父亲的出生城市是？",
-]
 
 DEFAULT_CONFIG = {
     "target_folder": "",
@@ -65,10 +50,8 @@ DEFAULT_CONFIG = {
     # known_devices[uid] = {"label": str, "first_seen": str, "listed": bool}
     # "listed" 的含义随模式变化：黑名单下 true=拉黑，白名单下 true=放行
     "known_devices": {},
-    # 摄像头/麦克风占用指示灯：长时间空闲时降频省 CPU（详见 device_indicator 模块）
-    "indicator_slowdown": True,
-    "indicator_active_interval": 1.0,
-    "indicator_idle_interval": 5.0,
+    # U 盘认证状态（见 ucprotect 模块）。密码与密保问题已移除。
+    "ucprotect": {},
     # 远程模式（v1.6.0）：用 API key 连接远程服务器上传拷贝到的文件 + 同步配置
     "remote": {
         "enabled": False,
@@ -88,11 +71,6 @@ DEFAULT_CONFIG = {
         "last_upload_at": "",
         "last_config_sync_at": "",
     },
-    "security": {
-        "password_hash": "",
-        "password_salt": "",
-        "qa": []  # [{"question": str, "answer_hash": str, "answer_salt": str}, ...]
-    }
 }
 
 # ---------- 名单模式（黑名单 / 白名单，二选一）----------
@@ -118,28 +96,6 @@ def is_device_allowed(info, mode):
     listed = bool(info.get("listed", False))
     return listed if normalize_list_mode(mode) == "whitelist" else not listed
 
-# ---------- 密码 / 密保答案哈希 ----------
-def hash_secret(secret: str, salt: str = None):
-    """
-    对 secret（密码或密保答案）做 SHA-256 + 盐 哈希。
-    返回 (salt, hash_hex)。salt 不传则随机生成 32 字节 hex。
-    """
-    if salt is None:
-        salt = secrets.token_hex(16)
-    h = hashlib.sha256((salt + secret).encode("utf-8")).hexdigest()
-    return salt, h
-
-def verify_secret(secret: str, salt: str, expected_hash: str) -> bool:
-    """校验 secret 与已存的 salt+hash 是否一致。"""
-    if not salt or not expected_hash:
-        return False
-    _, h = hash_secret(secret, salt)
-    return h == expected_hash
-
-def normalize_answer(answer: str) -> str:
-    """密保答案归一化：去首尾空格 + 转为小写（中文不受影响，但允许大小写不敏感匹配英文等）"""
-    return answer.strip().lower()
-
 def get_config():
     if not os.path.exists(CONFIG_PATH):
         return deepcopy(DEFAULT_CONFIG)
@@ -151,23 +107,16 @@ def get_config():
                 cfg[k] = v if not isinstance(v, (dict, list)) else (
                     {**v} if isinstance(v, dict) else list(v)
                 )
-        # 进一步补齐嵌套字段
-        sec = cfg.setdefault("security", {})
-        for k, v in DEFAULT_CONFIG["security"].items():
-            if k not in sec:
-                sec[k] = v if not isinstance(v, (dict, list)) else (
-                    {**v} if isinstance(v, dict) else list(v)
-                )
         # 名单模式归一化
         cfg["device_list_mode"] = normalize_list_mode(cfg.get("device_list_mode"))
-        # 指示灯参数类型归一化（旧配置可能是错的字符串/None）
-        cfg["indicator_slowdown"] = bool(cfg.get("indicator_slowdown", True))
-        for k, default in (("indicator_active_interval", 1.0),
-                           ("indicator_idle_interval", 5.0)):
-            try:
-                cfg[k] = max(0.01, float(cfg.get(k, default)))
-            except (TypeError, ValueError):
-                cfg[k] = default
+        # 已移除的功能从旧配置里清掉：占用指示灯参数、密码/密保段
+        for legacy_key in ("indicator_slowdown", "indicator_active_interval",
+                           "indicator_idle_interval"):
+            cfg.pop(legacy_key, None)
+        cfg.pop("security", None)
+        # U 盘认证段必须是 dict；空 dict 表示还没建立认证
+        if not isinstance(cfg.get("ucprotect"), dict):
+            cfg["ucprotect"] = {}
         # 远程模式段类型归一化
         rem = cfg.setdefault("remote", {})
         if not isinstance(rem, dict):
@@ -216,7 +165,10 @@ def get_config():
 def save_config(cfg):
     """
     原子写入配置文件：先写临时文件再改名，避免中途崩溃/断电留下半截 JSON。
-    半截 JSON 会让 get_config 解析失败，进而把用户的密码、设备名单全部回退成默认值。
+    半截 JSON 会让 get_config 解析失败；认证状态另有冗余副本，读失败也不会
+    丢认证（见 ucprotect.load_state）。
+
+    写完后把配置文件设为隐藏（Windows），减少误删、误改的机会。
     """
     tmp = CONFIG_PATH + ".tmp"
     try:
@@ -225,6 +177,14 @@ def save_config(cfg):
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, CONFIG_PATH)
+        try:
+            if sys.platform == "win32":
+                import ctypes
+                ctypes.windll.kernel32.SetFileAttributesW(str(CONFIG_PATH), 0x2)
+            else:
+                os.chmod(CONFIG_PATH, 0o600)
+        except Exception:
+            pass
     except Exception as e:
         try:
             logging.getLogger("UCopy").error(f"保存配置失败: {e}")
@@ -522,6 +482,9 @@ def get_total_files_and_size(root):
     return total_files, total_size
 
 def should_copy_file(filename, extensions, pattern):
+    # U 盘认证文件不参与复制，避免把密钥抄进备份目录
+    if filename.lower() == ucprotect.KEY_FILENAME:
+        return False
     if extensions.strip():
         exts = [e.strip().lower() for e in extensions.split(",") if e.strip()]
         if exts:
@@ -1062,75 +1025,23 @@ class DeviceMonitor:
         if self.thread:
             self.thread.join(timeout=2)
 
-# ---------- 桌面悬浮小圆点 ----------
-def _hex_to_rgb(color):
-    c = color.lstrip("#")
-    return tuple(int(c[i:i + 2], 16) for i in (0, 2, 4))
+# ---------- 右上角不可见点击区域 ----------
+class HotCorner:
+    """屏幕右上角的一小片不可见区域。
 
+    不绘制任何内容：窗口用 1% 不透明度（Windows 上完全看不到），没有 label、
+    没有图片、没有颜色变化。不能用 -transparentcolor / alpha=0，Windows 会让
+    透明像素的鼠标事件穿透，三击就永远收不到。
 
-def _blend(c1, c2, ratio):
-    """按 ratio(0~1) 把 c1 混向 c2"""
-    return tuple(int(round(a + (b - a) * ratio)) for a, b in zip(c1, c2))
-
-
-def build_dot_png(win_px, diameter, color, key, supersample=16):
+    连续点击 CLICKS_TO_OPEN 次才回调 on_activate（是否打开设置由调用方按
+    U 盘认证结果决定）。
     """
-    生成一张 win_px x win_px 的 PNG：中央为 diameter 像素的圆，
-    圆边缘做 supersample 抗锯齿处理，并把半透明像素预先混向透明键色。
-
-    这样即使 Tk 不支持带 alpha 的图片，边缘也不会出现锯齿或黑边。
-    """
-    fg = _hex_to_rgb(color)
-    bg = _hex_to_rgb(key)
-    r = diameter / 2.0
-    cx = cy = win_px / 2.0
-    ss = max(1, int(supersample))
-    rows = []
-    for y in range(win_px):
-        row = bytearray()
-        for x in range(win_px):
-            inside = 0
-            for sy in range(ss):
-                py = y + (sy + 0.5) / ss
-                for sx in range(ss):
-                    px = x + (sx + 0.5) / ss
-                    if (px - cx) ** 2 + (py - cy) ** 2 <= r * r:
-                        inside += 1
-            cover = inside / float(ss * ss)
-            if cover <= 0:
-                rgb = bg
-            elif cover >= 1:
-                rgb = fg
-            else:
-                rgb = _blend(bg, fg, cover)
-            row += bytes(rgb)
-        rows.append(bytes(row))
-
-    raw = b"".join(b"\x00" + row for row in rows)  # 每行前缀 0 = 无 PNG filter
-
-    def chunk(tag, data):
-        c = struct.pack(">I", len(data)) + tag + data
-        return c + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
-
-    ihdr = struct.pack(">IIBBBBB", win_px, win_px, 8, 2, 0, 0, 0)  # 8bit truecolor RGB
-    return (b"\x89PNG\r\n\x1a\n"
-            + chunk(b"IHDR", ihdr)
-            + chunk(b"IDAT", zlib.compress(raw, 9))
-            + chunk(b"IEND", b""))
-
-
-class FloatingDot:
-    """
-    屏幕右上角常驻的紫色小圆点，替代原来的系统托盘图标。
-    无边框、置顶、背景色抠除做透明，连续点击 3 次才打开设置面板。
-    """
-    SIZE = 6           # 小圆点直径（像素）
-    HIT = 24           # 透明点击区域边长，让小点也好连续点中
-    MARGIN = 6         # 距屏幕右边缘 / 上边缘的像素
+    SIZE = 40          # 点击区域边长（像素）
+    MARGIN = 4         # 距屏幕右边缘 / 上边缘的像素
     CLICKS_TO_OPEN = 3 # 需要连续点击的次数
     CLICK_INTERVAL = 1.2   # 相邻两次点击的最大间隔（秒），超时则重新计数
-    DOT_COLOR = "#8B5CF6"
-    TRANSPARENT_KEY = "#0A0B0C"   # 魔术色，与紫色差异大，用作透明键
+    BG_COLOR = "#000000"
+    ALPHA = 0.01       # 1% 不透明度：看不见，但鼠标事件不会被穿透
 
     def __init__(self, master, on_activate):
         self.on_activate = on_activate
@@ -1139,50 +1050,21 @@ class FloatingDot:
         self.win = tk.Toplevel(master)
         self.win.overrideredirect(True)
         self.win.title("UCopy")
+        self.win.configure(bg=self.BG_COLOR)
         try:
             self.win.attributes("-topmost", True)
         except tk.TclError:
             pass
         try:
-            # Windows 下用指定色做完全透明
-            self.win.attributes("-transparentcolor", self.TRANSPARENT_KEY)
+            self.win.attributes("-alpha", self.ALPHA)
         except tk.TclError:
             pass
-
-        self.current_color = self.DOT_COLOR
-        self._make_photo(self.DOT_COLOR)
-        self.label = tk.Label(
-            self.win, image=self.photo, bg=self.TRANSPARENT_KEY,
-            highlightthickness=0, bd=0, padx=0, pady=0
-        )
-        self.label.pack()
-        # 只在顶层窗口上绑定单击：若 label 和 toplevel 都绑，
-        # 一次点击会因 Tk 的 bindtag 传播被派发两次，导致计数翻倍
+        # 只在顶层窗口绑定单击：若子控件也绑，一次点击会因 Tk 的 bindtag
+        # 传播被派发两次，导致计数翻倍
         self.win.bind("<Button-1>", self._on_click)
         self.win.bind("<Button-2>", self._on_click)
         self.win.bind("<Button-3>", self._on_click)
-
         self.place_top_right()
-
-    def _make_photo(self, color):
-        """按给定颜色重新生成圆点图片（抗锯齿参数保持不变）"""
-        png = build_dot_png(self.HIT, self.SIZE, color, self.TRANSPARENT_KEY)
-        self.photo = tk.PhotoImage(data=base64.b64encode(png).decode("ascii"))
-
-    def set_color(self, color):
-        """
-        更新圆点颜色（摄像头在用=绿、仅麦克风在用=橙、空闲=紫）。
-        颜色没变则不重建图片，避免每秒轮询都刷一次控件。
-        """
-        if not color or color == self.current_color:
-            return
-        self.current_color = color
-        try:
-            self._make_photo(color)
-            self.label.configure(image=self.photo)
-        except tk.TclError:
-            # 窗口已销毁（程序退出中），忽略
-            pass
 
     def _on_click(self, event=None):
         """连续点击 CLICKS_TO_OPEN 次才触发，超时未达次数则重新计数"""
@@ -1192,12 +1074,10 @@ class FloatingDot:
         self._last_click = now
         self._clicks += 1
         if self._clicks < self.CLICKS_TO_OPEN:
-            # 中途超时自动归零
-            self.win.after(int(self.CLICK_INTERVAL * 1000), self._reset_clicks_if_idle)
-            # 返回 "break" 阻止事件继续沿 bindtag 传播，杜绝重复计数
+            self.win.after(int(self.CLICK_INTERVAL * 1000),
+                           self._reset_clicks_if_idle)
             return "break"
         self._clicks = 0
-        # 返回 "break" 阻止事件继续沿 bindtag 传播，杜绝重复触发
         self.on_activate()
         return "break"
 
@@ -1206,16 +1086,11 @@ class FloatingDot:
         if self._clicks and now - self._last_click >= self.CLICK_INTERVAL:
             self._clicks = 0
 
-    def _activate(self, event=None):
-        # 返回 "break" 阻止事件继续沿 bindtag 传播，杜绝重复触发
-        self.on_activate()
-        return "break"
-
     def place_top_right(self):
         self.win.update_idletasks()
         sw = self.win.winfo_screenwidth()
-        x = max(0, sw - self.HIT - self.MARGIN)
-        self.win.geometry(f"{self.HIT}x{self.HIT}+{x}+{self.MARGIN}")
+        x = max(0, sw - self.SIZE - self.MARGIN)
+        self.win.geometry(f"{self.SIZE}x{self.SIZE}+{x}+{self.MARGIN}")
 
     def destroy(self):
         try:
@@ -1224,14 +1099,14 @@ class FloatingDot:
             pass
 
 # ---------- 主应用 ----------
+# ---------- 主应用 ----------
 class UCopyApp:
     def __init__(self):
         self.config = get_config()
         self.logger = None
         self.monitor = None
-        self.floating_dot = None
-        self.indicator = None      # 摄像头/麦克风占用检测器
-        self.panel_open = False   # 设置面板/登录窗是否已打开（防重复创建）
+        self.hot_corner = None
+        self.panel_open = False   # 设置面板/认证窗口是否已打开（防重复创建）
         self.panel_win = None
         self._last_open_ts = 0.0  # 打开设置面板的防抖时间戳
         self.job_lock = threading.Lock()
@@ -1265,6 +1140,69 @@ class UCopyApp:
         self.logger.info("UCopy 启动")
         self.logger.debug(f"配置文件路径: {CONFIG_PATH}")
         self.logger.debug(f"目标目录: {target if target else '未设置'}")
+
+    # ---------- U 盘认证 ----------
+
+    def auth_state(self):
+        """当前认证状态（config 的 ucprotect 段）。"""
+        state = self.config.get("ucprotect")
+        return state if isinstance(state, dict) else {}
+
+    def has_auth(self):
+        return ucprotect.state_is_configured(self.auth_state())
+
+    def _restore_auth_state(self):
+        """启动时读认证状态。配置被删/损坏时从冗余副本恢复。"""
+        state, restored, source = ucprotect.load_state(
+            self.auth_state(), self.logger)
+        if state:
+            self.config["ucprotect"] = state
+            if restored:
+                try:
+                    save_config(self.config)
+                except Exception:
+                    pass
+                self.logger.warning(
+                    f"U 盘认证状态从冗余副本恢复（{source}），配置文件已补回")
+        # 旧配置里的密码/密保一律丢弃（get_config 已清，这里兜底并落盘）
+        if self.config.get("security"):
+            self.config.pop("security", None)
+            try:
+                save_config(self.config)
+            except Exception:
+                pass
+
+    def persist_auth_state(self, state):
+        """保存认证状态：配置 + 所有冗余副本。"""
+        self.config["ucprotect"] = state
+        self.config.pop("security", None)
+        written = ucprotect.save_state_copies(state, self.logger)
+        save_config(self.config)
+        try:
+            self.logger.info(
+                f"U 盘认证状态已保存（冗余副本 {len(written)} 处，"
+                f"认证 U 盘 {ucprotect.key_count(state)} 只）")
+        except Exception:
+            pass
+        return written
+
+    def clear_auth(self):
+        """解除认证：清掉配置段与全部冗余副本。"""
+        ucprotect.clear_state()
+        self.config["ucprotect"] = {}
+        self.config.pop("security", None)
+        save_config(self.config)
+
+    def start_auth_setup(self, on_success=None, on_close=None):
+        import ucopy_auth_ui as auth_ui
+        auth_ui.USBAuthSetupWindow(self.root, self, on_success=on_success,
+                                   on_close=on_close)
+
+    def open_settings_window(self):
+        self.panel_open = True
+        SettingsWindow(self.root, self, on_close=self._close_panel)
+
+    # ---------- 设备与复制 ----------
 
     def on_drive_inserted(self, drive_letter):
         self.logger.info(f"检测到U盘插入: {drive_letter}")
@@ -1340,86 +1278,20 @@ class UCopyApp:
             self.monitor.stop()
             self.monitor = None
 
-    def create_floating_dot(self):
-        """在屏幕右上角放一个置顶的紫色小圆点，连续点击三次打开设置面板。"""
-        self.floating_dot = FloatingDot(self.root, on_activate=self.show_settings)
+    def create_hot_corner(self):
+        """在屏幕右上角放一小片不可见的点击区域（连续点击三次触发认证）。"""
+        self.hot_corner = HotCorner(self.root, on_activate=self.show_settings)
 
-    def start_indicator(self):
-        """
-        启动摄像头/麦克风占用检测：
-          - 有程序在用摄像头 -> 小圆点变绿（麦克风同时在用也仍然是绿）
-          - 摄像头没人用、只有麦克风在用 -> 变橙
-          - 都空闲 -> 恢复紫色
-        轮询在后台线程里跑，控件更新统一切回主线程（Tk 非线程安全）。
-
-        长时间空闲时会自动降频（默认 5s 一次），检测到占用立刻恢复到 1s，
-        保证首次变化延迟仍是 1s。可通过 config["indicator_slowdown"]=False 关掉。
-        """
-        try:
-            cfg = self.config
-            self.indicator = device_indicator.IndicatorMonitor(
-                active_interval=float(cfg.get("indicator_active_interval", 1.0)),
-                idle_interval=float(cfg.get("indicator_idle_interval", 5.0)),
-                enable_idle_slowdown=bool(cfg.get("indicator_slowdown", True)),
-                on_change=self._on_indicator_change,
-                on_unknown_streak=self._on_indicator_unknown_streak,
-            )
-            self.indicator.start()
-            self.logger.info("摄像头/麦克风占用检测已启动（虚拟设备同样覆盖）")
-        except Exception as e:
-            self.logger.error(f"摄像头/麦克风检测启动失败，小圆点保持紫色: {e}")
-            self.indicator = None
-
-    def _on_indicator_change(self, state):
-        """检测线程回调：后台线程不能直接改 Tk，必须切回主线程"""
-        try:
-            color = device_indicator.state_color(state)
-            self.root.after(0, lambda: self._apply_indicator_color(color, state))
-        except Exception:
-            pass
-
-    def _apply_indicator_color(self, color, state):
-        if not self.floating_dot:
-            return
-        self.floating_dot.set_color(color)
-        if state != device_indicator.STATE_IDLE:
-            self.logger.info(f"小圆点状态切换: {state} ({color})")
-
-    def _on_indicator_unknown_streak(self, n):
-        """持续 N 次探测都失败（连续 (None, None)）时记录一条 warning。
-
-        n=0 是恢复信号（已探测到真实状态），不记录。n≥1 时写日志一次即可，
-        设备指示灯模块内部已防 spam。
-        """
-        if n <= 0:
-            return
-        try:
-            self.logger.warning(
-                f"摄像头/麦克风检测已连续 {n} 次失败（无法判定占用状态，"
-                f"指示灯保持紫色）"
-            )
-        except Exception:
-            pass
-
-    def stop_indicator(self):
-        if self.indicator:
-            try:
-                self.indicator.stop()
-                self.logger.info("摄像头/麦克风占用检测已停止")
-            except Exception:
-                pass
-            self.indicator = None
+    # ---------- 打开设置 ----------
 
     def show_settings(self, event=None):
-        """
-        打开设置面板的统一入口（小圆点连续点击三次触发）：
-          - 若已有面板/登录窗在开，直接前置，不重复创建
-          - 若未设置过密码，强制进入 SecuritySetupWindow
-          - 若已设置，弹 LoginWindow 校验密码
-          - 校验通过后回调进入 SettingsWindow
+        """打开设置面板的统一入口（右上角连点三次触发）。
 
-        注意：面板占用标记从“弹登录窗”这一刻就置位（不是等到 SettingsWindow），
-        否则登录窗阶段 panel_open 仍为 False，一次点击会开出两个密码窗。
+        - 还没有认证（首次启动 / 旧配置）：直接引导创建认证 U 盘，不要密码
+        - 有认证且当前插着有效认证 U 盘：直接进设置
+        - 有认证但没有有效 U 盘：给备份码入口（解除认证并重设）
+
+        面板占用标记从弹出认证窗口这一刻就置位，避免一次点击开出多个窗口。
         """
         now = time.time()
         # 事件可能因 Tk 的 bindtag 传播被派发多次，这里做 1 秒防抖兜底
@@ -1439,19 +1311,46 @@ class UCopyApp:
                 pass
             self.panel_open = False
 
-        def _open_settings():
+        # 还没有认证：不索取密码，直接引导创建
+        if not self.has_auth():
             self.panel_open = True
-            SettingsWindow(self.root, self, on_close=self._close_panel)
+            self.start_auth_setup(on_success=self.open_settings_window,
+                                  on_close=self._close_panel)
+            return
 
-        # 立刻占位：登录窗 / 首次设置窗期间也禁止重复创建
+        hits, failures = ucprotect.find_keys(self.auth_state())
+        if hits:
+            try:
+                self.logger.info(
+                    f"U 盘认证通过: {hits[0]['drive'].get('drive')} "
+                    f"key_id={hits[0]['record'].get('key_id')}")
+            except Exception:
+                pass
+            self.open_settings_window()
+            return
+
+        try:
+            if failures:
+                detail = ", ".join(
+                    f"{f['drive'].get('drive')}:{f['reason']}"
+                    for f in failures)
+                self.logger.warning(f"插入的 U 盘未通过认证（{detail}），"
+                                    "等待备份码")
+            else:
+                self.logger.warning("未检测到认证 U 盘，等待备份码")
+        except Exception:
+            pass
         self.panel_open = True
-        sec = self.config.get("security", {})
-        if not sec.get("password_hash"):
-            SecuritySetupWindow(self.root, self, on_success=_open_settings,
-                                on_close=self._close_panel)
-        else:
-            LoginWindow(self.root, self, on_success=_open_settings,
-                        on_close=self._close_panel)
+        import ucopy_auth_ui as auth_ui
+        auth_ui.BackupUnlockWindow(self.root, self,
+                                   on_reset=self._after_auth_reset,
+                                   on_close=self._close_panel)
+
+    def _after_auth_reset(self):
+        """备份码校验通过、认证已解除后：引导重新创建认证。"""
+        self.panel_open = True
+        self.start_auth_setup(on_success=self.open_settings_window,
+                              on_close=self._close_panel)
 
     def _close_panel(self):
         self.panel_open = False
@@ -1464,520 +1363,21 @@ class UCopyApp:
         except Exception:
             pass
         self.stop_monitor()
-        self.stop_indicator()
-        if self.floating_dot:
-            self.floating_dot.destroy()
+        if self.hot_corner:
+            self.hot_corner.destroy()
         self.root.quit()
         self.root.destroy()
         sys.exit(0)
 
     def run(self):
         self.init_logger()
-        self.create_floating_dot()
+        self.create_hot_corner()
         self.start_monitor()
-        self.start_indicator()
-        # 首次启动引导设置密码；已有密码则不打扰，点击三次小圆点即可打开面板
-        if not self.config.get("security", {}).get("password_hash"):
+        self._restore_auth_state()
+        # 没有认证就自动引导创建；已有认证不打扰，插入 U 盘后连点三次即可
+        if not self.has_auth():
             self.root.after(500, self.show_settings)
         self.root.mainloop()
-
-# ---------- 密码设置窗口（首次强制） ----------
-class SecuritySetupWindow:
-    """
-    首次打开设置面板前强制要求：设置登录密码 + 3 个密保问题。
-    关闭窗口必须完成设置（target=modal 阻塞）。
-    """
-    MIN_PASSWORD_LEN = 4
-    QA_COUNT = 3
-
-    def __init__(self, master, app, on_success, on_close=None):
-        self.app = app
-        self.on_success = on_success  # 回调：完成设置后进入 SettingsWindow
-        self.on_close = on_close      # 回调：窗口关闭时释放面板占用标记
-        self.win = tk.Toplevel(master)
-        self.win.title("UCopy 安全设置")
-        self.win.resizable(False, False)
-        self.win.protocol("WM_DELETE_WINDOW", self._block_close)
-
-        ttk.Label(
-            self.win,
-            text="首次使用，请设置登录密码与密保问题",
-            font=("", 10, "bold")
-        ).grid(row=0, column=0, columnspan=3, padx=10, pady=(10, 6), sticky="w")
-
-        # ---- 密码 ----
-        frm_pwd = ttk.LabelFrame(self.win, text="设置登录密码", padding=5)
-        frm_pwd.grid(row=1, column=0, columnspan=3, padx=10, pady=5, sticky="ew")
-
-        ttk.Label(frm_pwd, text=f"密码（至少 {self.MIN_PASSWORD_LEN} 位）:").grid(row=0, column=0, sticky="w", padx=5, pady=2)
-        self.pwd_var = tk.StringVar()
-        ttk.Entry(frm_pwd, textvariable=self.pwd_var, show="*", width=24).grid(row=0, column=1, padx=5)
-
-        ttk.Label(frm_pwd, text="确认密码:").grid(row=1, column=0, sticky="w", padx=5, pady=2)
-        self.pwd2_var = tk.StringVar()
-        ttk.Entry(frm_pwd, textvariable=self.pwd2_var, show="*", width=24).grid(row=1, column=1, padx=5)
-
-        ttk.Label(frm_pwd, text="提示: 密码用于保护设置面板，请妥善保管。",
-                  foreground="gray").grid(row=2, column=0, columnspan=2, sticky="w", padx=5, pady=(2, 0))
-
-        # ---- 密保 ----
-        frm_qa = ttk.LabelFrame(self.win, text=f"密保问题（请设置 {self.QA_COUNT} 个，用于找回密码）", padding=5)
-        frm_qa.grid(row=2, column=0, columnspan=3, padx=10, pady=5, sticky="ew")
-
-        self.q_vars = []   # List[(question_var, answer_var)]
-        for i in range(self.QA_COUNT):
-            q_var = tk.StringVar(value=SECURITY_QUESTIONS[i])
-            a_var = tk.StringVar()
-            ttk.Label(frm_qa, text=f"问题 {i + 1}:").grid(row=i, column=0, sticky="w", padx=5, pady=2)
-            q_combo = ttk.Combobox(frm_qa, textvariable=q_var, values=SECURITY_QUESTIONS,
-                                   width=30, state="normal")
-            q_combo.grid(row=i, column=1, padx=5, pady=2)
-            ttk.Label(frm_qa, text="答案:").grid(row=i, column=2, sticky="w", padx=5, pady=2)
-            ttk.Entry(frm_qa, textvariable=a_var, show="*", width=20).grid(row=i, column=3, padx=5, pady=2)
-            self.q_vars.append((q_var, a_var))
-
-        ttk.Label(frm_qa, text="提示: 答案不区分大小写，请设置您能记住的固定答案。",
-                  foreground="gray").grid(row=self.QA_COUNT, column=0, columnspan=4,
-                                            sticky="w", padx=5, pady=(2, 0))
-
-        # ---- 提交 ----
-        btn_frame = ttk.Frame(self.win)
-        btn_frame.grid(row=3, column=0, columnspan=3, pady=10)
-        ttk.Button(btn_frame, text="保存并进入设置", command=self.save).pack(side=tk.LEFT, padx=5)
-
-        self.win.grab_set()
-
-    def _block_close(self):
-        messagebox.showwarning("必须设置", "请先完成密码与密保设置，才能使用本程序。", parent=self.win)
-
-    def save(self):
-        pwd = self.pwd_var.get()
-        pwd2 = self.pwd2_var.get()
-        if len(pwd) < self.MIN_PASSWORD_LEN:
-            messagebox.showerror("错误", f"密码长度不能少于 {self.MIN_PASSWORD_LEN} 位", parent=self.win)
-            return
-        if pwd != pwd2:
-            messagebox.showerror("错误", "两次输入的密码不一致", parent=self.win)
-            return
-
-        # 收集密保
-        qa = []
-        for i, (q_var, a_var) in enumerate(self.q_vars):
-            q = q_var.get().strip()
-            a = a_var.get()
-            if not q:
-                messagebox.showerror("错误", f"第 {i + 1} 个密保问题不能为空", parent=self.win)
-                return
-            if not a.strip():
-                messagebox.showerror("错误", f"第 {i + 1} 个密保答案不能为空", parent=self.win)
-                return
-            salt, h = hash_secret(normalize_answer(a))
-            qa.append({"question": q, "answer_hash": h, "answer_salt": salt})
-
-        pwd_salt, pwd_hash = hash_secret(pwd)
-        self.app.config["security"] = {
-            "password_hash": pwd_hash,
-            "password_salt": pwd_salt,
-            "qa": qa
-        }
-        save_config(self.app.config)
-        try:
-            self.app.logger.info("安全设置已初始化（密码 + 密保问题）")
-        except Exception:
-            pass
-        self.win.destroy()
-        if self.on_close:
-            self.on_close()
-        if self.on_success:
-            self.on_success()
-
-
-# ---------- 登录窗口（每次进入设置前） ----------
-class LoginWindow:
-    """
-    校验登录密码。校验通过后回调 on_success 进入 SettingsWindow。
-    忘记密码入口：跳到 ForgotPasswordWindow，走密保问题校验后重置密码。
-    """
-    MAX_ATTEMPTS = 5  # 失败超过次数强制退出
-
-    def __init__(self, master, app, on_success, on_close=None):
-        self.app = app
-        self.on_success = on_success
-        self.on_close = on_close      # 回调：窗口关闭时释放面板占用标记
-        self.attempts = 0
-        self._locked = False  # 触顶后置 True，幂等保护
-        self.win = tk.Toplevel(master)
-        self.win.title("UCopy - 验证密码")
-        self.win.resizable(False, False)
-        self.win.protocol("WM_DELETE_WINDOW", self.cancel)
-
-        ttk.Label(self.win, text="请输入登录密码以进入设置面板",
-                  font=("", 10)).grid(row=0, column=0, columnspan=2, padx=20, pady=(15, 6))
-
-        self.pwd_var = tk.StringVar()
-        entry = ttk.Entry(self.win, textvariable=self.pwd_var, show="*", width=28)
-        entry.grid(row=1, column=0, columnspan=2, padx=20, pady=5)
-        entry.focus_set()
-
-        self.err_var = tk.StringVar(value="")
-        ttk.Label(self.win, textvariable=self.err_var, foreground="red").grid(
-            row=2, column=0, columnspan=2, padx=20, pady=(0, 5))
-
-        btn_frame = ttk.Frame(self.win)
-        btn_frame.grid(row=3, column=0, columnspan=2, pady=10)
-        ttk.Button(btn_frame, text="确定", command=self.verify).pack(side=tk.LEFT, padx=5)
-        ttk.Button(btn_frame, text="忘记密码", command=self.forgot).pack(side=tk.LEFT, padx=5)
-        ttk.Button(btn_frame, text="取消", command=self.cancel).pack(side=tk.LEFT, padx=5)
-
-        self.win.bind("<Return>", lambda e: self.verify())
-        self.win.grab_set()
-
-    def _close(self):
-        """统一的窗口关闭：释放 grab、销毁窗口、释放面板占用标记"""
-        try:
-            self.win.grab_release()
-        except tk.TclError:
-            pass
-        try:
-            self.win.destroy()
-        except tk.TclError:
-            pass
-        if self.on_close:
-            self.on_close()
-
-    def cancel(self):
-        """
-        取消登录：只关闭密码窗口，程序与后台 U 盘复制继续运行。
-        （旧实现会直接退出整个程序，导致误点取消后 UCopy 静默消失）
-        """
-        try:
-            self.app.logger.info("用户取消密码输入，关闭登录窗口")
-        except Exception:
-            pass
-        self._close()
-
-    def verify(self):
-        if self._locked:
-            return
-        sec = self.app.config.get("security", {})
-        salt = sec.get("password_salt", "")
-        expected = sec.get("password_hash", "")
-        if verify_secret(self.pwd_var.get(), salt, expected):
-            try:
-                self.app.logger.info("设置面板密码验证通过")
-            except Exception:
-                pass
-            self._close()
-            if self.on_success:
-                self.on_success()
-            return
-
-        self.attempts += 1
-        left = self.MAX_ATTEMPTS - self.attempts
-        try:
-            self.app.logger.warning(
-                f"设置面板密码错误（第 {self.attempts}/{self.MAX_ATTEMPTS} 次）"
-            )
-        except Exception:
-            pass
-        if left <= 0:
-            # 达到上限：仅关闭密码窗口，程序与后台 U 盘复制继续运行，
-            # 留下审计日志供事后追溯。需要再试可再次点击三次右上角小圆点。
-            try:
-                self.app.logger.warning(
-                    f"设置面板密码连续 {self.MAX_ATTEMPTS} 次错误，临时锁定，"
-                    "U 盘复制功能未受影响"
-                )
-            except Exception:
-                pass
-            self._locked = True
-            self._close()
-            messagebox.showerror(
-                "已临时锁定",
-                f"密码连续 {self.MAX_ATTEMPTS} 次错误，已关闭设置面板。\n"
-                "后台 U 盘复制功能继续运行，需要时可再次点击三次右上角小圆点。",
-                parent=self.app.root,
-            )
-            return
-        self.err_var.set(f"密码错误，还可尝试 {left} 次")
-        self.pwd_var.set("")
-
-    def forgot(self):
-        if self._locked:
-            return
-        # 进入密保找回流程
-        sec = self.app.config.get("security", {})
-        qa = sec.get("qa", [])
-        if not qa:
-            messagebox.showerror("错误", "未配置密保问题，无法找回密码", parent=self.win)
-            return
-        self.win.grab_release()
-        self.win.withdraw()
-        ForgotPasswordWindow(self.win, self.app, qa, on_reset=self._on_reset_done)
-
-    def _on_reset_done(self):
-        """密保校验通过、重置密码后：关掉（已隐藏的）登录窗并直接进入设置"""
-        self._close()
-        if self.on_success:
-            self.on_success()
-
-
-class ForgotPasswordWindow:
-    """
-    密保找回流程：依次回答所有密保问题，全部答对才能重置密码。
-    """
-    def __init__(self, master, app, qa, on_reset):
-        self.app = app
-        self.qa = qa
-        self.on_reset = on_reset  # 重置完成回调
-        self.win = tk.Toplevel(master)
-        self.win.title("找回密码")
-        self.win.resizable(False, False)
-        self.win.grab_set()
-
-        ttk.Label(
-            self.win,
-            text="请依次回答以下密保问题，全部答对后可重置密码",
-            font=("", 10)
-        ).grid(row=0, column=0, columnspan=2, padx=15, pady=(10, 5), sticky="w")
-
-        self.answer_vars = []
-        for i, item in enumerate(qa):
-            ttk.Label(self.win, text=f"{i + 1}. {item['question']}").grid(
-                row=1 + i, column=0, sticky="w", padx=10, pady=3)
-            a_var = tk.StringVar()
-            ttk.Entry(self.win, textvariable=a_var, show="*", width=24).grid(
-                row=1 + i, column=1, padx=10, pady=3)
-            self.answer_vars.append(a_var)
-
-        self.err_var = tk.StringVar(value="")
-        ttk.Label(self.win, textvariable=self.err_var, foreground="red").grid(
-            row=1 + len(qa), column=0, columnspan=2, padx=10, pady=(2, 4))
-
-        btn_frame = ttk.Frame(self.win)
-        btn_frame.grid(row=2 + len(qa), column=0, columnspan=2, pady=8)
-        ttk.Button(btn_frame, text="下一步", command=self.check_answers).pack(side=tk.LEFT, padx=5)
-        ttk.Button(btn_frame, text="取消", command=self.cancel).pack(side=tk.LEFT, padx=5)
-
-    def check_answers(self):
-        wrong = []
-        for i, (item, a_var) in enumerate(zip(self.qa, self.answer_vars)):
-            ans = a_var.get()
-            if not verify_secret(normalize_answer(ans), item["answer_salt"], item["answer_hash"]):
-                wrong.append(i + 1)
-        if wrong:
-            self.err_var.set(f"第 {', '.join(map(str, wrong))} 题答案错误，请重试")
-            return
-        # 全部答对，进入重置密码
-        self.win.destroy()
-        ResetPasswordWindow(self.win.master, self.app, after_reset=self.on_reset)
-
-    def cancel(self):
-        self.win.destroy()
-        # 把登录窗口恢复显示
-        try:
-            self.win.master.deiconify()
-        except Exception:
-            pass
-
-
-class ResetPasswordWindow:
-    """通过密保后，重置新密码"""
-    MIN_PASSWORD_LEN = SecuritySetupWindow.MIN_PASSWORD_LEN
-
-    def __init__(self, master, app, after_reset):
-        self.app = app
-        self.after_reset = after_reset
-        self.win = tk.Toplevel(master)
-        self.win.title("重置密码")
-        self.win.resizable(False, False)
-        self.win.grab_set()
-
-        ttk.Label(self.win, text="密保校验通过，请设置新密码",
-                  font=("", 10)).grid(row=0, column=0, columnspan=2, padx=20, pady=(12, 6))
-
-        ttk.Label(self.win, text=f"新密码（至少 {self.MIN_PASSWORD_LEN} 位）:").grid(
-            row=1, column=0, sticky="w", padx=10, pady=4)
-        self.pwd_var = tk.StringVar()
-        ttk.Entry(self.win, textvariable=self.pwd_var, show="*", width=22).grid(
-            row=1, column=1, padx=10, pady=4)
-
-        ttk.Label(self.win, text="确认新密码:").grid(
-            row=2, column=0, sticky="w", padx=10, pady=4)
-        self.pwd2_var = tk.StringVar()
-        ttk.Entry(self.win, textvariable=self.pwd2_var, show="*", width=22).grid(
-            row=2, column=1, padx=10, pady=4)
-
-        btn_frame = ttk.Frame(self.win)
-        btn_frame.grid(row=3, column=0, columnspan=2, pady=10)
-        ttk.Button(btn_frame, text="重置", command=self.save).pack(side=tk.LEFT, padx=5)
-        ttk.Button(btn_frame, text="取消", command=self.cancel).pack(side=tk.LEFT, padx=5)
-
-    def save(self):
-        pwd = self.pwd_var.get()
-        pwd2 = self.pwd2_var.get()
-        if len(pwd) < self.MIN_PASSWORD_LEN:
-            messagebox.showerror("错误", f"密码长度不能少于 {self.MIN_PASSWORD_LEN} 位", parent=self.win)
-            return
-        if pwd != pwd2:
-            messagebox.showerror("错误", "两次输入的密码不一致", parent=self.win)
-            return
-        salt, h = hash_secret(pwd)
-        sec = self.app.config.setdefault("security", {})
-        sec["password_salt"] = salt
-        sec["password_hash"] = h
-        save_config(self.app.config)
-        try:
-            self.app.logger.info("密码已通过密保重置")
-        except Exception:
-            pass
-        messagebox.showinfo("完成", "密码已重置", parent=self.win)
-        self.win.destroy()
-        if self.after_reset:
-            self.after_reset()
-
-    def cancel(self):
-        self.win.destroy()
-
-
-# ---------- 修改密码 / 修改密保（设置面板内入口） ----------
-class ChangePasswordWindow:
-    """在设置面板内修改密码：需先输入旧密码"""
-    MIN_PASSWORD_LEN = SecuritySetupWindow.MIN_PASSWORD_LEN
-
-    def __init__(self, master, app):
-        self.app = app
-        self.win = tk.Toplevel(master)
-        self.win.title("修改密码")
-        self.win.resizable(False, False)
-        self.win.grab_set()
-
-        ttk.Label(self.win, text="修改登录密码", font=("", 10, "bold")).grid(
-            row=0, column=0, columnspan=2, padx=20, pady=(10, 6))
-
-        ttk.Label(self.win, text="当前密码:").grid(row=1, column=0, sticky="w", padx=10, pady=4)
-        self.old_var = tk.StringVar()
-        ttk.Entry(self.win, textvariable=self.old_var, show="*", width=22).grid(
-            row=1, column=1, padx=10, pady=4)
-
-        ttk.Label(self.win, text=f"新密码（至少 {self.MIN_PASSWORD_LEN} 位）:").grid(
-            row=2, column=0, sticky="w", padx=10, pady=4)
-        self.new_var = tk.StringVar()
-        ttk.Entry(self.win, textvariable=self.new_var, show="*", width=22).grid(
-            row=2, column=1, padx=10, pady=4)
-
-        ttk.Label(self.win, text="确认新密码:").grid(row=3, column=0, sticky="w", padx=10, pady=4)
-        self.new2_var = tk.StringVar()
-        ttk.Entry(self.win, textvariable=self.new2_var, show="*", width=22).grid(
-            row=3, column=1, padx=10, pady=4)
-
-        self.err_var = tk.StringVar(value="")
-        ttk.Label(self.win, textvariable=self.err_var, foreground="red").grid(
-            row=4, column=0, columnspan=2, padx=10, pady=(2, 4))
-
-        btn_frame = ttk.Frame(self.win)
-        btn_frame.grid(row=5, column=0, columnspan=2, pady=8)
-        ttk.Button(btn_frame, text="保存", command=self.save).pack(side=tk.LEFT, padx=5)
-        ttk.Button(btn_frame, text="取消", command=self.win.destroy).pack(side=tk.LEFT, padx=5)
-
-    def save(self):
-        sec = self.app.config.get("security", {})
-        if not verify_secret(self.old_var.get(), sec.get("password_salt", ""), sec.get("password_hash", "")):
-            self.err_var.set("当前密码错误")
-            return
-        new = self.new_var.get()
-        if len(new) < self.MIN_PASSWORD_LEN:
-            self.err_var.set(f"新密码长度不能少于 {self.MIN_PASSWORD_LEN} 位")
-            return
-        if new != self.new2_var.get():
-            self.err_var.set("两次输入的新密码不一致")
-            return
-        salt, h = hash_secret(new)
-        sec["password_salt"] = salt
-        sec["password_hash"] = h
-        self.app.config["security"] = sec
-        save_config(self.app.config)
-        try:
-            self.app.logger.info("登录密码已修改")
-        except Exception:
-            pass
-        messagebox.showinfo("完成", "密码已修改", parent=self.win)
-        self.win.destroy()
-
-
-class ChangeQAWindow:
-    """在设置面板内修改密保问题：需先校验当前密码"""
-    QA_COUNT = SecuritySetupWindow.QA_COUNT
-
-    def __init__(self, master, app):
-        self.app = app
-        self.win = tk.Toplevel(master)
-        self.win.title("修改密保问题")
-        self.win.resizable(False, False)
-        self.win.grab_set()
-
-        ttk.Label(self.win, text=f"修改密保问题（{self.QA_COUNT} 个）", font=("", 10, "bold")).grid(
-            row=0, column=0, columnspan=4, padx=10, pady=(10, 6))
-
-        ttk.Label(self.win, text="请先输入当前密码:").grid(row=1, column=0, sticky="w", padx=5, pady=4)
-        self.pwd_var = tk.StringVar()
-        ttk.Entry(self.win, textvariable=self.pwd_var, show="*", width=20).grid(
-            row=1, column=1, padx=5, pady=4)
-
-        # 复用现有密保问题为默认值
-        existing_qa = app.config.get("security", {}).get("qa", [])
-        default_questions = (
-            [item.get("question", SECURITY_QUESTIONS[i]) for i, item in enumerate(existing_qa)]
-            + SECURITY_QUESTIONS
-        )[: max(self.QA_COUNT, len(existing_qa))]
-
-        self.q_vars = []
-        for i in range(self.QA_COUNT):
-            ttk.Label(self.win, text=f"问题 {i + 1}:").grid(row=2 + i, column=0, sticky="w", padx=5, pady=2)
-            q_var = tk.StringVar(value=default_questions[i] if i < len(default_questions) else SECURITY_QUESTIONS[i])
-            ttk.Combobox(self.win, textvariable=q_var, values=SECURITY_QUESTIONS,
-                         width=30, state="normal").grid(row=2 + i, column=1, padx=5, pady=2)
-            ttk.Label(self.win, text="新答案:").grid(row=2 + i, column=2, sticky="w", padx=5, pady=2)
-            a_var = tk.StringVar()
-            ttk.Entry(self.win, textvariable=a_var, show="*", width=20).grid(row=2 + i, column=3, padx=5, pady=2)
-            self.q_vars.append((q_var, a_var))
-
-        self.err_var = tk.StringVar(value="")
-        ttk.Label(self.win, textvariable=self.err_var, foreground="red").grid(
-            row=2 + self.QA_COUNT, column=0, columnspan=4, padx=5, pady=(2, 4))
-
-        btn_frame = ttk.Frame(self.win)
-        btn_frame.grid(row=3 + self.QA_COUNT, column=0, columnspan=4, pady=8)
-        ttk.Button(btn_frame, text="保存", command=self.save).pack(side=tk.LEFT, padx=5)
-        ttk.Button(btn_frame, text="取消", command=self.win.destroy).pack(side=tk.LEFT, padx=5)
-
-    def save(self):
-        sec = self.app.config.get("security", {})
-        if not verify_secret(self.pwd_var.get(), sec.get("password_salt", ""), sec.get("password_hash", "")):
-            self.err_var.set("当前密码错误")
-            return
-        qa = []
-        for i, (q_var, a_var) in enumerate(self.q_vars):
-            q = q_var.get().strip()
-            a = a_var.get()
-            if not q:
-                self.err_var.set(f"第 {i + 1} 个问题不能为空")
-                return
-            if not a.strip():
-                self.err_var.set(f"第 {i + 1} 个答案不能为空")
-                return
-            salt, h = hash_secret(normalize_answer(a))
-            qa.append({"question": q, "answer_hash": h, "answer_salt": salt})
-        sec["qa"] = qa
-        self.app.config["security"] = sec
-        save_config(self.app.config)
-        try:
-            self.app.logger.info("密保问题已更新")
-        except Exception:
-            pass
-        messagebox.showinfo("完成", "密保问题已更新", parent=self.win)
-        self.win.destroy()
-
 
 # ---------- 远程模式：强制确认弹窗 ----------
 class RemoteConsentWindow:
@@ -2225,23 +1625,132 @@ class SettingsWindow:
 
         self.on_mode_changed()   # 初始化按钮文字与提示
 
+        # ---- U 盘认证 ----
+        frame_auth = ttk.LabelFrame(parent, text="U 盘认证", padding=5)
+        frame_auth.grid(row=2, column=0, columnspan=2, padx=5, pady=5,
+                        sticky="ew")
+        frame_auth.columnconfigure(1, weight=1)
+        self._build_auth_frame(frame_auth)
+
         # ---- 远程模式 ----
         frame_remote = ttk.LabelFrame(parent, text="远程模式（v1.5.0+）",
                                        padding=5)
-        frame_remote.grid(row=2, column=0, columnspan=2, padx=5, pady=5,
+        frame_remote.grid(row=3, column=0, columnspan=2, padx=5, pady=5,
                           sticky="nsew")
         frame_remote.columnconfigure(1, weight=1)
         self._build_remote_frame(frame_remote)
 
         # 底部按钮
         btn_frame = ttk.Frame(parent)
-        btn_frame.grid(row=3, column=0, columnspan=2, pady=10)
+        btn_frame.grid(row=4, column=0, columnspan=2, pady=10)
         ttk.Button(btn_frame, text="保存并隐藏", command=self.save_and_hide).pack(side=tk.LEFT, padx=5)
-        ttk.Button(btn_frame, text="修改密码", command=self.change_password).pack(side=tk.LEFT, padx=5)
-        ttk.Button(btn_frame, text="修改密保", command=self.change_qa).pack(side=tk.LEFT, padx=5)
         ttk.Button(btn_frame, text="退出程序", command=self.app.quit_app).pack(side=tk.LEFT, padx=5)
 
         self.win.grab_set()
+
+    # ---------- U 盘认证面板 ----------
+
+    def _build_auth_frame(self, parent):
+        self.auth_status_var = tk.StringVar(value="")
+        ttk.Label(parent, textvariable=self.auth_status_var,
+                  justify="left", anchor="w").grid(
+            row=0, column=0, columnspan=2, sticky="ew", padx=5, pady=2)
+
+        self.strict_var = tk.BooleanVar(
+            value=bool(self.app.auth_state().get("strict")))
+        ttk.Checkbutton(
+            parent, text="严格模式（认证 U 盘还必须与创建时的 U 盘识别号一致）",
+            variable=self.strict_var,
+            command=self._on_strict_toggle).grid(
+            row=1, column=0, columnspan=2, sticky="w", padx=5, pady=2)
+
+        btn_row = ttk.Frame(parent)
+        btn_row.grid(row=2, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        ttk.Button(btn_row, text="为其他 U 盘安装认证",
+                   command=self.install_auth_to_usb).pack(side=tk.LEFT, padx=4)
+        ttk.Button(btn_row, text="使用备份码重置认证",
+                   command=self.reset_auth_via_backup).pack(side=tk.LEFT, padx=4)
+
+        ttk.Label(
+            parent,
+            text="打开设置：插入认证 U 盘，在屏幕右上角连点三次（那里不显示任何东西）。\n"
+                 "备份码只在创建认证时显示一次；为其他 U 盘安装认证不会改变备份码。",
+            foreground="#666", justify="left").grid(
+            row=3, column=0, columnspan=2, sticky="w", padx=5, pady=(6, 0))
+        self._refresh_auth_status()
+
+    def _refresh_auth_status(self):
+        state = self.app.auth_state()
+        if not ucprotect.state_is_configured(state):
+            self.auth_status_var.set("尚未建立认证")
+            try:
+                self.strict_var.set(False)
+            except Exception:
+                pass
+            return
+        hits, _ = ucprotect.find_keys(state)
+        self.auth_status_var.set(
+            f"已启用 · 认证 U 盘 {ucprotect.key_count(state)} 只 · "
+            f"当前插入有效认证 {len(hits)} 只 · "
+            f"严格模式 {'已开启' if state.get('strict') else '未开启'}")
+        try:
+            self.strict_var.set(bool(state.get("strict")))
+        except Exception:
+            pass
+
+    def _on_strict_toggle(self):
+        state = self.app.auth_state()
+        if not ucprotect.state_is_configured(state):
+            return
+        enable = bool(self.strict_var.get())
+        if enable:
+            ok = messagebox.askyesno(
+                "开启严格模式",
+                "严格模式下，认证 U 盘必须与创建认证时的 U 盘识别号一致。\n"
+                "重新格式化 U 盘或换用别的 U 盘后，旧认证会失效，需要重新安装。\n\n"
+                "确定开启吗？",
+                parent=self.win)
+            if not ok:
+                self.strict_var.set(False)
+                return
+        state["strict"] = enable
+        self.app.persist_auth_state(state)
+        self._refresh_auth_status()
+        try:
+            self.app.logger.info(
+                f"U 盘认证严格模式已{'开启' if enable else '关闭'}")
+        except Exception:
+            pass
+
+    def install_auth_to_usb(self):
+        if not ucprotect.state_is_configured(self.app.auth_state()):
+            messagebox.showerror("尚未认证", "请先创建认证 U 盘。",
+                                 parent=self.win)
+            return
+        import ucopy_auth_ui as auth_ui
+        win = auth_ui.InstallKeyWindow(self.win, self.app)
+        self.win.wait_window(win.win)
+        self._refresh_auth_status()
+
+    def reset_auth_via_backup(self):
+        if not messagebox.askyesno(
+                "重置认证",
+                "重置需要创建认证时显示的 32 位备份码。\n"
+                "重置后所有认证 U 盘立即失效，需要重新创建。\n\n"
+                "继续吗？", parent=self.win):
+            return
+        import ucopy_auth_ui as auth_ui
+        auth_ui.BackupUnlockWindow(
+            self.win, self.app, reset_only=True,
+            on_reset=self._after_auth_reset_from_settings)
+
+    def _after_auth_reset_from_settings(self):
+        # 关掉设置面板，再启动创建认证引导；成功后重新打开设置
+        self.on_close()
+        self.app.panel_open = True
+        self.app.start_auth_setup(
+            on_success=self.app.open_settings_window,
+            on_close=self.app._close_panel)
 
     def _build_remote_frame(self, parent):
         """构造远程模式子面板（v1.6.0：API key 认证 + v1.7.1：自适应）。"""
@@ -2671,7 +2180,7 @@ class SettingsWindow:
             messagebox.showerror("连接失败", str(e), parent=self.win)
 
     def pull_remote_config(self):
-        """从服务器拉取配置（覆盖本地 security.* 之外的所有字段）。"""
+        """从服务器拉取配置（覆盖本地除认证与远程段之外的所有字段）。"""
         url = self.remote_url_var.get().strip()
         client_name = self.remote_client_name_var.get().strip()
         api_key, _ = self._get_remote_key()
@@ -2687,9 +2196,9 @@ class SettingsWindow:
                 messagebox.showinfo("提示", "服务器上还没有保存任何配置",
                                     parent=self.win)
                 return
-            # 保留本地 security（不要被覆盖）
-            local_sec = self.app.config.get("security", {}) or {}
-            new_cfg = {**remote_cfg, "security": local_sec}
+            # 保留本地认证状态（服务器上不存实例密钥，也不能覆盖本地）
+            local_auth = self.app.config.get("ucprotect", {}) or {}
+            new_cfg = {**remote_cfg, "ucprotect": local_auth}
             # 不要覆盖 remote 段（server_url / enabled / 等是本地的）
             new_cfg["remote"] = self.app.config.get("remote", {})
             self.app.config = new_cfg
@@ -2699,7 +2208,7 @@ class SettingsWindow:
                 auto_upload=bool(self.remote_auto_var.get()),
             )
             self.app.remote_uploader.client = client
-            messagebox.showinfo("成功", "已从服务器拉取配置（密码/密保保留本地）",
+            messagebox.showinfo("成功", "已从服务器拉取配置（认证状态保留本地）",
                                 parent=self.win)
             try:
                 self.app.config["remote"]["last_config_sync_at"] = (
@@ -2834,10 +2343,8 @@ class SettingsWindow:
             for handler in new_logger.handlers:
                 self.app.logger.addHandler(handler)
 
-        # 保留 self.app.config 中 UI 未编辑的字段（security、known_devices 等），
-        # 仅覆盖当前面板上修改过的字段。
-        # 注意：以前这里显式列字段，结果漏掉了 security，每次"保存并隐藏"
-        # 都会把磁盘上的密码/密保擦成默认值，导致重启后又要重设。
+        # 保留 self.app.config 中 UI 未编辑的字段（ucprotect、known_devices 等），
+        # 仅覆盖当前面板上修改过的字段。认证状态不在本面板编辑，必须原样带走。
         cfg = {
             **self.app.config,
             "target_folder": target,
@@ -2863,12 +2370,6 @@ class SettingsWindow:
         finally:
             if self.on_close_cb:
                 self.on_close_cb()
-
-    def change_password(self):
-        ChangePasswordWindow(self.win, self.app)
-
-    def change_qa(self):
-        ChangeQAWindow(self.win, self.app)
 
 if __name__ == "__main__":
     app = UCopyApp()

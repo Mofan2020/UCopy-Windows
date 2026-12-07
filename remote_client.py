@@ -67,7 +67,8 @@ REMOTE_REDACT_KEYS = ("password_hash", "password_salt", "qa")
 
 def sanitize_config_for_remote(cfg: dict) -> dict:
     """
-    把 cfg 复制一份，移除 security.password_hash / password_salt / qa。
+    把 cfg 复制一份，移除 security.password_hash / password_salt / qa，
+    并整段移除 ucprotect（U 盘认证状态里有实例密钥，绝不上传服务器）。
 
     双层防御的一层：即使服务端也剥，客户端先剥一次，
     避免日志、错误响应、临时缓存泄漏密码哈希。
@@ -79,6 +80,8 @@ def sanitize_config_for_remote(cfg: dict) -> dict:
         return cfg
     out = {}
     for k, v in cfg.items():
+        if k == "ucprotect":
+            continue
         if k == "security":
             sec = v if isinstance(v, dict) else {}
             sec_out = {

@@ -273,11 +273,13 @@ REDACT_KEYS = ("password_hash", "password_salt", "qa")
 
 
 def _redact(cfg: dict) -> dict:
-    """剥除 security.* 字段。"""
+    """剥除 security.* 字段，并整段丢弃 ucprotect（U 盘认证状态只在客户端）。"""
     if not isinstance(cfg, dict):
         return cfg
     out = {}
     for k, v in cfg.items():
+        if k == "ucprotect":
+            continue
         if k == "security":
             sec = v if isinstance(v, dict) else {}
             out[k] = {sk: sv for sk, sv in sec.items() if sk not in REDACT_KEYS}
