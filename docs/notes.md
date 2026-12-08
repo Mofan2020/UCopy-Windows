@@ -33,9 +33,51 @@ Keychain / 机器绑定）。配置文件同步会剥掉 `security.*` 与整个 
 
 ### 下面这些版本记录是逐版的
 
-v1.8.2 把备份码入口移到命令行。v1.8.1 只修发布流水线。v1.8.0 是本次恢复开发的
-内容。v1.7.7 → v1.7.1 是远程模式那条线；v1.4.2 / v1.4.3 / v1.5.0 在
-[notes-history.md](notes-history.md)。
+v1.8.3 增加 --help 与单实例锁。v1.8.2 把备份码入口移到命令行。v1.8.1 只修发布
+流水线。v1.8.0 是本次恢复开发的内容。v1.7.7 → v1.7.1 是远程模式那条线；
+v1.4.2 / v1.4.3 / v1.5.0 在 [notes-history.md](notes-history.md)。
+
+---
+
+## v1.8.3 — --help / -h 与单实例锁
+
+### 需求
+
+1. 支持 `-h` / `--help` 显示帮助；有参数执行对应操作，无参数正常启动。
+2. 同一时间只允许一个 UCopy 实例，用 `~/ucopy.pid` 判断。
+3. 校验 PID 是否是 UCopy 时不能靠 exe 文件名，用户可能改过名字。
+4. 退出时删除 PID 文件。
+
+### 实现
+
+- `parse_cli()` 返回 `("run" | "help" | "recovery", code)`；未知参数抛 `ValueError`，
+  由启动流程弹参数错误窗口并以退出码 2 结束。
+- `show_help()`：有终端（`stdout.isatty()`）直接打印；打包后的 windowed EXE 没有
+  可用 stdout，改用消息框显示同一份 `HELP_TEXT`。
+- `~/ucopy.pid` 生命周期：`claim_instance_pid()` 先检查旧内容，确认没有活着的
+  UCopy 才写入自己的 PID；`release_instance_pid()` 只在文件内容等于自己 PID 时删除，
+  退出按钮和 `atexit` 都会调用。
+- 识别 PID 归属：
+  1. 每个实例启动时创建互斥体 `Local\\UCopy-<pid>`，并持有到进程结束。
+     其它实例用 `OpenMutexW` 查这个名字，能打开就说明该 PID 的进程是 UCopy。
+  2. 老版本没有互斥体时，用 `QueryFullProcessImageNameW` 取路径，比较路径或
+     SHA-256 文件摘要。改了 exe 名字但内容一样仍能认出来。
+  3. POSIX 开发环境读 `/proc/<pid>/cmdline` 或 `ps -p <pid> -o command=`。
+- `--recovery` 与单实例的配合：发现已有实例时先询问是否关闭，确认后
+  `TerminateProcess` 并等待退出，再 claim PID 文件；普通启动发现已有实例时直接
+  以退出码 0 结束，不创建第二个窗口。
+
+### 测试
+
+`.selftest.py` 第 8b 节：`-h` / `--help` / 无参数 / `--recovery` / 未知参数的解析，
+PID 路径与文件名，已有实例时 claim 失败且不覆盖，PID 不是 UCopy 或已死时可以接管，
+`release_instance_pid()` 删除自己的文件。
+
+### 已知未验
+
+- Windows 真机上的互斥体识别、`QueryFullProcessImageNameW`、TerminateProcess
+  流程没有实际跑过；本机只验证了文件与解析逻辑，Windows API 分支靠 ctypes 声明。
+- windowed EXE 的 `--help` 消息框没有在真机上看过。
 
 ---
 

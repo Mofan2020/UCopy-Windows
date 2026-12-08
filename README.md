@@ -32,6 +32,18 @@ On first launch UCopy guides you through creating an authentication USB drive: p
 
 Prebuilt `UCopy.exe` is available on the [Releases](https://github.com/Mofan2020/UCopy-Windows/releases) page (AMD64).
 
+## Command-Line Options
+
+| Option | Effect |
+|---|---|
+| none | Normal background start |
+| `-h` / `--help` | Show help |
+| `--recovery <code>` | Disable authentication with the backup code and restart setup |
+
+UCopy is single-instance: every start checks `%USERPROFILE%\ucopy.pid`. If the PID in the file is alive and identified as UCopy, the new process exits; if the PID is dead, the file is corrupt, or the process is not UCopy, the file is treated as stale and replaced. The owner deletes the file on exit. Identification does not use the executable name: it first checks a mutex created by the program, then falls back to the executable path or a content hash, so renaming the EXE still works.
+
+The packaged EXE is a windowed program, so `--help` shows a help dialog; console builds print to stdout as well.
+
 ## Opening the Settings Panel
 
 1. Insert an authorized USB drive (its root contains a `ucprotect.key` accepted by this machine).

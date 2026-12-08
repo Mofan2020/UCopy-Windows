@@ -3,6 +3,7 @@ import sys
 import re
 import json
 import time
+import atexit
 import hashlib
 import secrets
 import datetime
@@ -10,6 +11,7 @@ import threading
 import queue
 import logging
 import logging.handlers
+import subprocess
 from copy import deepcopy
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -124,8 +126,57 @@ def parse_recovery_code(argv):
     return code
 
 
-# 当前运行的 UCopy 进程 PID。--recovery 会先关掉旧实例，避免它把认证状态又写回来。
-INSTANCE_PID_PATH = os.path.join(os.path.expanduser("~"), ".ucopy_instance.pid")
+HELP_TEXT = """UCopy - Windows U 盘自动复制工具
+
+用法:
+  UCopy.exe                     正常启动并在后台运行
+  UCopy.exe -h, --help          显示本帮助
+  UCopy.exe --recovery <备份码>  认证 U 盘全部丢失时，用创建认证时显示的
+                                32 位备份码解除认证并重新设置
+
+说明:
+  - 单实例运行：同一时间只允许一个 UCopy 进程。
+  - 认证 U 盘插好后，在屏幕右上角连点三次打开设置面板。
+"""
+
+
+def parse_cli(argv):
+    """解析命令行。返回 ("run" | "help" | "recovery", 备份码或 None)。"""
+    args = list(argv or [])
+    if "-h" in args or "--help" in args:
+        return "help", None
+    code = parse_recovery_code(args)
+    if code is not None:
+        return "recovery", code
+    if args:
+        raise ValueError(f"未知参数: {' '.join(args)}\n\n{HELP_TEXT}")
+    return "run", None
+
+
+def show_help():
+    """显示帮助。有终端就打印，否则（windowed exe）用消息框。"""
+    printed = False
+    try:
+        if sys.stdout is not None and sys.stdout.isatty():
+            print(HELP_TEXT)
+            printed = True
+    except Exception:
+        pass
+    if printed:
+        return
+    try:
+        root = tk.Tk()
+        root.withdraw()
+        messagebox.showinfo("UCopy 帮助", HELP_TEXT)
+        root.destroy()
+    except Exception:
+        pass
+
+
+# 单实例锁：~/ucopy.pid 记录拥有者 PID。文件里 PID 存活且确认是 UCopy 时，
+# 新实例不启动；否则视为残留，覆盖后继续。退出时只由拥有者删除。
+INSTANCE_PID_PATH = os.path.join(os.path.expanduser("~"), "ucopy.pid")
+_INSTANCE_MUTEX = None
 
 
 def write_instance_pid(pid=None):
@@ -143,6 +194,15 @@ def read_instance_pid():
         return int(value) if value.isdigit() else None
     except (OSError, ValueError):
         return None
+
+
+def release_instance_pid():
+    """退出时清掉 PID 文件。只有内容是本进程 PID 时才删，避免误删别人的。"""
+    try:
+        if read_instance_pid() == os.getpid():
+            os.remove(INSTANCE_PID_PATH)
+    except OSError:
+        pass
 
 
 def is_pid_alive(pid):
@@ -180,6 +240,164 @@ def terminate_pid(pid):
         return True
     except OSError:
         return False
+
+
+def _ucopy_mutex_name(pid):
+    return f"Local\\UCopy-{pid}"
+
+
+def create_instance_marker():
+    """创建以本进程 PID 命名的互斥体。
+
+    其它实例靠它判断「这个 PID 是不是 UCopy」，与 exe 文件名无关。
+    """
+    global _INSTANCE_MUTEX
+    if sys.platform != "win32" or _INSTANCE_MUTEX:
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL,
+                                     wintypes.LPCWSTR]
+        k32.CreateMutexW.restype = wintypes.HANDLE
+        _INSTANCE_MUTEX = k32.CreateMutexW(
+            None, False, _ucopy_mutex_name(os.getpid()))
+    except Exception:
+        _INSTANCE_MUTEX = None
+
+
+def _mutex_exists(pid):
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenMutexW.argtypes = [wintypes.DWORD, wintypes.BOOL,
+                                   wintypes.LPCWSTR]
+        k32.OpenMutexW.restype = wintypes.HANDLE
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        handle = k32.OpenMutexW(0x00100000, False,  # SYNCHRONIZE
+                                _ucopy_mutex_name(pid))
+        if handle:
+            k32.CloseHandle(handle)
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _process_image_path(pid):
+    """Windows：取目标进程的可执行文件绝对路径。失败返回空串。"""
+    if sys.platform != "win32":
+        return ""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL,
+                                    wintypes.DWORD]
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+            ctypes.POINTER(wintypes.DWORD)]
+        k32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        handle = k32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return ""
+        try:
+            buf = ctypes.create_unicode_buffer(32768)
+            size = wintypes.DWORD(len(buf))
+            if k32.QueryFullProcessImageNameW(handle, 0, buf,
+                                              ctypes.byref(size)):
+                return buf.value
+        finally:
+            k32.CloseHandle(handle)
+    except Exception:
+        pass
+    return ""
+
+
+def _file_sha256(path):
+    try:
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return ""
+
+
+def _process_cmdline(pid):
+    """POSIX 开发环境用：读目标进程命令行。"""
+    try:
+        proc_path = f"/proc/{pid}/cmdline"
+        if os.path.exists(proc_path):
+            with open(proc_path, "rb") as f:
+                return f.read().replace(b"\0", b" ").decode(errors="replace")
+    except OSError:
+        pass
+    try:
+        result = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "command="],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=2, encoding="utf-8", errors="replace")
+        return result.stdout or ""
+    except Exception:
+        return ""
+
+
+def process_is_ucopy(pid):
+    """判断一个存活 PID 是否是 UCopy。
+
+    Windows 不靠 exe 文件名：优先看本程序创建的互斥体
+    （Local\\UCopy-<pid>），其次比较可执行文件路径或文件内容摘要。
+    这样用户改 exe 名字也能认出来。
+    """
+    if not is_pid_alive(pid):
+        return False
+    if sys.platform == "win32":
+        if _mutex_exists(pid):
+            return True
+        theirs = _process_image_path(pid)
+        if not theirs:
+            return False
+        if getattr(sys, "frozen", False):
+            ours = os.path.abspath(sys.executable)
+            if os.path.normcase(os.path.abspath(theirs)) == \
+                    os.path.normcase(ours):
+                return True
+            ours_hash = _file_sha256(ours)
+            return bool(ours_hash) and ours_hash == _file_sha256(theirs)
+        # 开发模式（python.exe）：只能看命令行
+        return "ucopy" in _process_cmdline(pid).lower() or \
+            "ucopy" in os.path.basename(theirs).lower()
+    return "ucopy" in _process_cmdline(pid).lower()
+
+
+def find_running_instance():
+    """返回正在运行的 UCopy PID；没有则 None。PID 文件损坏/进程已死都算没有。"""
+    pid = read_instance_pid()
+    if pid and pid != os.getpid() and process_is_ucopy(pid):
+        return pid
+    return None
+
+
+def claim_instance_pid():
+    """尝试成为唯一实例。成功时写 PID 文件、创建互斥体并注册退出清理。"""
+    pid = read_instance_pid()
+    if pid and pid != os.getpid() and process_is_ucopy(pid):
+        return False
+    write_instance_pid()
+    create_instance_marker()
+    atexit.register(release_instance_pid)
+    return True
+
 
 def get_config():
     if not os.path.exists(CONFIG_PATH):
@@ -1203,8 +1421,6 @@ class UCopyApp:
         self.root.withdraw()
         self.root.title("UCopy")
 
-        write_instance_pid()
-
         set_auto_start(self.config.get("auto_start", False))
 
     def _init_remote_from_config(self):
@@ -1477,10 +1693,7 @@ class UCopyApp:
         self.stop_monitor()
         if self.hot_corner:
             self.hot_corner.destroy()
-        try:
-            os.remove(INSTANCE_PID_PATH)
-        except OSError:
-            pass
+        release_instance_pid()
         self.root.quit()
         self.root.destroy()
         sys.exit(0)
@@ -2469,7 +2682,7 @@ class SettingsWindow:
 
 if __name__ == "__main__":
     try:
-        _recovery_code = parse_recovery_code(sys.argv[1:])
+        _action, _recovery_code = parse_cli(sys.argv[1:])
     except ValueError as e:
         _root = tk.Tk()
         _root.withdraw()
@@ -2477,24 +2690,29 @@ if __name__ == "__main__":
         _root.destroy()
         sys.exit(2)
 
-    if _recovery_code is not None:
-        _old_pid = read_instance_pid()
-        if _old_pid and _old_pid != os.getpid() and is_pid_alive(_old_pid):
+    if _action == "help":
+        show_help()
+        sys.exit(0)
+
+    _running = find_running_instance()
+    if _running:
+        if _action == "recovery":
+            # 恢复要先关掉旧实例，否则它会把内存里的认证状态重新写回磁盘
             _root = tk.Tk()
             _root.withdraw()
             _ok = messagebox.askyesno(
                 "UCopy 正在运行",
-                f"恢复认证需要先关闭正在运行的 UCopy（PID {_old_pid}）。\n"
+                f"恢复认证需要先关闭正在运行的 UCopy（PID {_running}）。\n"
                 "关闭后正在进行的上传会中断。\n\n继续吗？")
             _root.destroy()
             if not _ok:
                 sys.exit(0)
-            terminate_pid(_old_pid)
+            terminate_pid(_running)
             for _ in range(50):
-                if not is_pid_alive(_old_pid):
+                if not (is_pid_alive(_running) and process_is_ucopy(_running)):
                     break
                 time.sleep(0.1)
-            if is_pid_alive(_old_pid):
+            if is_pid_alive(_running) and process_is_ucopy(_running):
                 _root = tk.Tk()
                 _root.withdraw()
                 messagebox.showerror(
@@ -2502,6 +2720,12 @@ if __name__ == "__main__":
                     "旧的 UCopy 进程没有退出，请手动结束后重新运行本命令。")
                 _root.destroy()
                 sys.exit(1)
+        else:
+            # 单实例：已经有 UCopy 在运行，不再启动第二个
+            sys.exit(0)
+
+    if not claim_instance_pid():
+        sys.exit(0)
 
     app = UCopyApp()
     if _recovery_code is not None:
