@@ -33,9 +33,47 @@ Keychain / 机器绑定）。配置文件同步会剥掉 `security.*` 与整个 
 
 ### 下面这些版本记录是逐版的
 
-v1.8.1 只修发布流水线（macOS runner 标签过期、Windows 构建脚本）。v1.8.0 是本次恢复
-开发的内容。v1.7.7 → v1.7.1 是远程模式那条线；v1.4.2 / v1.4.3 / v1.5.0 在
+v1.8.2 把备份码入口移到命令行。v1.8.1 只修发布流水线。v1.8.0 是本次恢复开发的
+内容。v1.7.7 → v1.7.1 是远程模式那条线；v1.4.2 / v1.4.3 / v1.5.0 在
 [notes-history.md](notes-history.md)。
+
+---
+
+## v1.8.2 — 备份码改为命令行 `--recovery`
+
+### 需求
+
+不再通过右上角三击弹出备份码输入框；改为启动时传参：
+
+```powershell
+UCopy.exe --recovery "<YourBackupCode>"
+```
+
+### 实现
+
+- `parse_recovery_code(argv)`：取 `--recovery` 后面一项；缺值/空值抛 `ValueError`，
+  由启动流程弹参数错误窗口并以退出码 2 结束。
+- `UCopyApp.recover_with_backup_code()`：先读配置，配置里没有认证状态就尝试从冗余
+  副本恢复；校验备份码失败则保持原状态并退出码 1；成功则 `clear_auth()`（清配置段 +
+  全部副本），提示后继续 `run()`，因为没有认证而自动引导创建新认证 U 盘。
+- 删除 `ucopy_auth_ui.BackupUnlockWindow` 与设置面板的「使用备份码重置认证」按钮。
+  有认证但没有有效 U 盘时，三击保持静默，只在日志里写一行提示用 `--recovery`。
+- 新增 `~/.ucopy_instance.pid`：启动时写入当前 PID，退出时删除。`--recovery` 启动时
+  如果发现还有活着的旧实例，会先询问是否关闭它（确认后 `TerminateProcess`），
+  等待退出后再解除认证。否则旧实例内存里的认证状态会在下一次 `save_config` 时
+  把刚清掉的认证写回来。
+
+### 测试
+
+`.selftest.py` 第 8 节：`--recovery` 解析（正常/缺参数/空串）、备份码容错、源文件里
+不再有 `BackupUnlockWindow`、设置面板移除重置按钮、PID 文件读写与 `is_pid_alive`。
+第 7 节改为断言「有认证但没有有效 U 盘时不打开任何窗口、面板不占位」。
+
+### 已知未验
+
+- Windows 上真实运行 `UCopy.exe --recovery`：关掉旧实例、备份码校验、重设引导这三段
+  没有在真机上点过；本机只验证了纯 Python 逻辑。
+- 备份码会出现在命令行历史里，文档已提示。没有做 `--recovery-file` 之类的隐藏输入。
 
 ---
 

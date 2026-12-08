@@ -1,6 +1,6 @@
-## UCopy v1.8.1 - Beta
+## UCopy v1.8.2 - Beta
 
-> v1.8.0 的服务器产物构建失败，没有上传到 Release。请使用本版本，它包含完整的客户端与两个平台的服务器。
+> 备份码恢复改为命令行参数。v1.8.0 缺失的服务器产物已在 v1.8.1 补齐，本版本包含完整产物。
 
 ### 本次更新中做出了下列优化：
 
@@ -9,6 +9,7 @@
 - UCopy Server 支持 Windows（x64），Windows 上没有 openssl 时自动以 HTTP 启动
 - Windows 上通过 Web GUI 切换协议并重启时，服务会在 2 秒后自动拉起
 - Web GUI 在非 macOS 平台隐藏 launchd 自启动卡片
+- 备份码恢复改为命令行 `UCopy.exe --recovery "备份码"`，右上角不再弹出备份码输入框
 
 ### 本次更新中添加了下列功能：
 
@@ -27,3 +28,4 @@
 - 从服务器拉取配置可能覆盖本地认证状态
 - U 盘认证文件会被复制进备份目录
 - 修复发布流程：macOS 构建改用 macos-15 runner，Windows 改用 build_windows.py
+- 恢复认证前自动关闭仍在运行的 UCopy 实例，避免旧实例把认证状态写回来

@@ -37,7 +37,7 @@ Prebuilt `UCopy.exe` is available on the [Releases](https://github.com/Mofan2020
 1. Insert an authorized USB drive (its root contains a `ucprotect.key` accepted by this machine).
 2. Go to the top-right corner of the screen and click three times inside a roughly 40×40 px area, with less than 1.2 s between clicks.
 
-Nothing is drawn there: no dot, no color, no tooltip. Without a valid key, the triple-click opens a backup-code prompt instead of the settings panel.
+Nothing is drawn there: no dot, no color, no tooltip. Without a valid key, the triple-click opens nothing; recovery is done with the `--recovery` command-line option.
 
 ## USB Key Authentication
 
@@ -55,7 +55,15 @@ Insert one authorized drive plus the target drive, then use "Install authenticat
 
 ### Backup code
 
-Shown once after creation: 32 hex characters, grouped in eights. Only a PBKDF2-SHA256 hash is stored. If every authorized drive is lost, triple-click the hotspot, enter the backup code, and UCopy disables authentication and restarts the setup wizard. A new backup code is issued after the reset.
+Shown once after creation: 32 hex characters, grouped in eights. Only a PBKDF2-SHA256 hash is stored.
+
+If every authorized drive is lost, quit the running UCopy and run:
+
+```powershell
+UCopy.exe --recovery "your-backup-code"
+```
+
+With a valid code UCopy disables authentication and guides you through creating a new authorized drive; a new backup code is issued afterwards. If an instance is still running, the command asks before closing it. The code will appear in your shell history, so clear it afterwards if that matters.
 
 **If both the drives and the backup code are lost, there is no recovery.** That is deliberate: any backdoor that bypasses authentication can also be used by someone else.
 

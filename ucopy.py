@@ -96,6 +96,91 @@ def is_device_allowed(info, mode):
     listed = bool(info.get("listed", False))
     return listed if normalize_list_mode(mode) == "whitelist" else not listed
 
+
+def parse_recovery_code(argv):
+    """从命令行参数里取 --recovery <code>。
+
+    没有该参数返回 None；有参数但缺值或为空时抛 ValueError。
+    备份码本身由 ucprotect.normalize_backup_code 负责去掉空格/连字符。
+    """
+    args = list(argv or [])
+    for item in args:
+        if item.startswith("--recovery="):
+            code = item.split("=", 1)[1].strip()
+            if not code:
+                raise ValueError(
+                    '--recovery 的备份码不能为空，例如：UCopy.exe --recovery "你的备份码"')
+            return code
+    if "--recovery" not in args:
+        return None
+    index = args.index("--recovery")
+    if index + 1 >= len(args):
+        raise ValueError(
+            '--recovery 需要一个备份码，例如：UCopy.exe --recovery "你的备份码"')
+    code = args[index + 1].strip()
+    if not code:
+        raise ValueError(
+            '--recovery 的备份码不能为空，例如：UCopy.exe --recovery "你的备份码"')
+    return code
+
+
+# 当前运行的 UCopy 进程 PID。--recovery 会先关掉旧实例，避免它把认证状态又写回来。
+INSTANCE_PID_PATH = os.path.join(os.path.expanduser("~"), ".ucopy_instance.pid")
+
+
+def write_instance_pid(pid=None):
+    try:
+        with open(INSTANCE_PID_PATH, "w", encoding="utf-8") as f:
+            f.write(str(pid if pid is not None else os.getpid()))
+    except OSError:
+        pass
+
+
+def read_instance_pid():
+    try:
+        with open(INSTANCE_PID_PATH, "r", encoding="utf-8") as f:
+            value = f.read().strip()
+        return int(value) if value.isdigit() else None
+    except (OSError, ValueError):
+        return None
+
+
+def is_pid_alive(pid):
+    if not pid or pid <= 0:
+        return False
+    if sys.platform == "win32":
+        try:
+            handle = win32api.OpenProcess(0x1000, False, pid)  # QUERY_LIMITED
+            exit_code = win32api.GetExitCodeProcess(handle)
+            win32api.CloseHandle(handle)
+            return exit_code == 259  # STILL_ACTIVE
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def terminate_pid(pid):
+    """结束指定进程（仅用于 --recovery 关闭旧实例）。"""
+    if not pid or pid <= 0:
+        return False
+    if sys.platform == "win32":
+        try:
+            handle = win32api.OpenProcess(0x0001, False, pid)  # PROCESS_TERMINATE
+            win32api.TerminateProcess(handle, 1)
+            win32api.CloseHandle(handle)
+            return True
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 15)
+        return True
+    except OSError:
+        return False
+
 def get_config():
     if not os.path.exists(CONFIG_PATH):
         return deepcopy(DEFAULT_CONFIG)
@@ -1099,7 +1184,6 @@ class HotCorner:
             pass
 
 # ---------- 主应用 ----------
-# ---------- 主应用 ----------
 class UCopyApp:
     def __init__(self):
         self.config = get_config()
@@ -1118,6 +1202,8 @@ class UCopyApp:
         self.root = tk.Tk()
         self.root.withdraw()
         self.root.title("UCopy")
+
+        write_instance_pid()
 
         set_auto_start(self.config.get("auto_start", False))
 
@@ -1289,7 +1375,7 @@ class UCopyApp:
 
         - 还没有认证（首次启动 / 旧配置）：直接引导创建认证 U 盘，不要密码
         - 有认证且当前插着有效认证 U 盘：直接进设置
-        - 有认证但没有有效 U 盘：给备份码入口（解除认证并重设）
+        - 有认证但没有有效 U 盘：保持静默（恢复入口在命令行 --recovery）
 
         面板占用标记从弹出认证窗口这一刻就置位，避免一次点击开出多个窗口。
         """
@@ -1334,23 +1420,49 @@ class UCopyApp:
                 detail = ", ".join(
                     f"{f['drive'].get('drive')}:{f['reason']}"
                     for f in failures)
-                self.logger.warning(f"插入的 U 盘未通过认证（{detail}），"
-                                    "等待备份码")
+                self.logger.warning(
+                    f"插入的 U 盘未通过认证（{detail}）；"
+                    "如需用备份码恢复，请重新启动 UCopy.exe --recovery <备份码>")
             else:
-                self.logger.warning("未检测到认证 U 盘，等待备份码")
+                self.logger.warning(
+                    "未检测到认证 U 盘；恢复认证请重新启动 "
+                    "UCopy.exe --recovery <备份码>")
         except Exception:
             pass
-        self.panel_open = True
-        import ucopy_auth_ui as auth_ui
-        auth_ui.BackupUnlockWindow(self.root, self,
-                                   on_reset=self._after_auth_reset,
-                                   on_close=self._close_panel)
+        # 不再弹任何窗口：备份码入口已移到命令行参数 --recovery
+        self.panel_open = False
 
-    def _after_auth_reset(self):
-        """备份码校验通过、认证已解除后：引导重新创建认证。"""
-        self.panel_open = True
-        self.start_auth_setup(on_success=self.open_settings_window,
-                              on_close=self._close_panel)
+    def recover_with_backup_code(self, code):
+        """用命令行传入的备份码解除认证。返回是否成功。
+
+        成功后会清掉认证状态与全部冗余副本；调用方继续 run()，启动流程会
+        因为没有认证而自动引导创建新的认证 U 盘。
+        """
+        state = self.auth_state()
+        if not ucprotect.state_is_configured(state):
+            state, _restored, _source = ucprotect.load_state(state, self.logger)
+            if state:
+                self.config["ucprotect"] = state
+        if not ucprotect.state_is_configured(state):
+            messagebox.showerror(
+                "没有认证状态",
+                "本机没有 U 盘认证状态，不需要恢复。")
+            return False
+        if not ucprotect.verify_backup_code(state, code):
+            messagebox.showerror(
+                "备份码不正确",
+                "备份码不正确，认证状态没有改变。")
+            return False
+        self.clear_auth()
+        try:
+            self.logger.warning("使用命令行备份码解除了 U 盘认证")
+        except Exception:
+            pass
+        messagebox.showinfo(
+            "认证已解除",
+            "备份码正确，认证已解除。\n\n"
+            "接下来会引导创建新的认证 U 盘。")
+        return True
 
     def _close_panel(self):
         self.panel_open = False
@@ -1365,6 +1477,10 @@ class UCopyApp:
         self.stop_monitor()
         if self.hot_corner:
             self.hot_corner.destroy()
+        try:
+            os.remove(INSTANCE_PID_PATH)
+        except OSError:
+            pass
         self.root.quit()
         self.root.destroy()
         sys.exit(0)
@@ -1668,13 +1784,13 @@ class SettingsWindow:
         btn_row.grid(row=2, column=0, columnspan=2, sticky="w", pady=(4, 0))
         ttk.Button(btn_row, text="为其他 U 盘安装认证",
                    command=self.install_auth_to_usb).pack(side=tk.LEFT, padx=4)
-        ttk.Button(btn_row, text="使用备份码重置认证",
-                   command=self.reset_auth_via_backup).pack(side=tk.LEFT, padx=4)
 
         ttk.Label(
             parent,
             text="打开设置：插入认证 U 盘，在屏幕右上角连点三次（那里不显示任何东西）。\n"
-                 "备份码只在创建认证时显示一次；为其他 U 盘安装认证不会改变备份码。",
+                 "备份码只在创建认证时显示一次；为其他 U 盘安装认证不会改变备份码。\n"
+                 "认证 U 盘全部丢失时，关闭程序后运行：\n"
+                 "UCopy.exe --recovery \"你的备份码\"",
             foreground="#666", justify="left").grid(
             row=3, column=0, columnspan=2, sticky="w", padx=5, pady=(6, 0))
         self._refresh_auth_status()
@@ -1731,26 +1847,6 @@ class SettingsWindow:
         win = auth_ui.InstallKeyWindow(self.win, self.app)
         self.win.wait_window(win.win)
         self._refresh_auth_status()
-
-    def reset_auth_via_backup(self):
-        if not messagebox.askyesno(
-                "重置认证",
-                "重置需要创建认证时显示的 32 位备份码。\n"
-                "重置后所有认证 U 盘立即失效，需要重新创建。\n\n"
-                "继续吗？", parent=self.win):
-            return
-        import ucopy_auth_ui as auth_ui
-        auth_ui.BackupUnlockWindow(
-            self.win, self.app, reset_only=True,
-            on_reset=self._after_auth_reset_from_settings)
-
-    def _after_auth_reset_from_settings(self):
-        # 关掉设置面板，再启动创建认证引导；成功后重新打开设置
-        self.on_close()
-        self.app.panel_open = True
-        self.app.start_auth_setup(
-            on_success=self.app.open_settings_window,
-            on_close=self.app._close_panel)
 
     def _build_remote_frame(self, parent):
         """构造远程模式子面板（v1.6.0：API key 认证 + v1.7.1：自适应）。"""
@@ -2372,5 +2468,46 @@ class SettingsWindow:
                 self.on_close_cb()
 
 if __name__ == "__main__":
+    try:
+        _recovery_code = parse_recovery_code(sys.argv[1:])
+    except ValueError as e:
+        _root = tk.Tk()
+        _root.withdraw()
+        messagebox.showerror("参数错误", str(e))
+        _root.destroy()
+        sys.exit(2)
+
+    if _recovery_code is not None:
+        _old_pid = read_instance_pid()
+        if _old_pid and _old_pid != os.getpid() and is_pid_alive(_old_pid):
+            _root = tk.Tk()
+            _root.withdraw()
+            _ok = messagebox.askyesno(
+                "UCopy 正在运行",
+                f"恢复认证需要先关闭正在运行的 UCopy（PID {_old_pid}）。\n"
+                "关闭后正在进行的上传会中断。\n\n继续吗？")
+            _root.destroy()
+            if not _ok:
+                sys.exit(0)
+            terminate_pid(_old_pid)
+            for _ in range(50):
+                if not is_pid_alive(_old_pid):
+                    break
+                time.sleep(0.1)
+            if is_pid_alive(_old_pid):
+                _root = tk.Tk()
+                _root.withdraw()
+                messagebox.showerror(
+                    "无法关闭 UCopy",
+                    "旧的 UCopy 进程没有退出，请手动结束后重新运行本命令。")
+                _root.destroy()
+                sys.exit(1)
+
     app = UCopyApp()
+    if _recovery_code is not None:
+        if not app.recover_with_backup_code(_recovery_code):
+            try:
+                app.root.destroy()
+            finally:
+                sys.exit(1)
     app.run()
