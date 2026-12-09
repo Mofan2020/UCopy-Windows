@@ -1,4 +1,4 @@
-## UCopy v1.8.3 - Beta
+## UCopy v1.8.3 - 正式版
 
 > 新增 --help / -h 与单实例运行。备份码恢复入口仍为 --recovery。
 

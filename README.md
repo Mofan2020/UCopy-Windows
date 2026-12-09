@@ -44,6 +44,37 @@ UCopy is single-instance: every start checks `%USERPROFILE%\ucopy.pid`. If the P
 
 The packaged EXE is a windowed program, so `--help` shows a help dialog; console builds print to stdout as well.
 
+## Usage
+
+### First run
+
+1. Double-click `UCopy.exe` (or run `python ucopy.py`). There is no main window; the "Create authentication USB" dialog opens.
+2. Insert a USB drive, click "Refresh", and select it. Enable strict mode if you want the drive identifier bound to the key.
+3. Click "Create authentication USB". `ucprotect.key` is written to the drive root and a 32-character backup code is shown once. Copy it, tick "I have saved the backup code", then click "Done".
+4. The settings panel opens: choose the target folder, adjust filters if needed, and click "Save and hide".
+5. UCopy keeps running in the background with nothing visible in the top-right corner.
+
+### Day to day
+
+- Inserting a USB drive starts a copy into `<target>\<label>_<serial>\`, preserving the directory structure.
+- Re-inserting the same drive only processes new or changed files (same size and mtime are skipped; different ones are overwritten). Extra files already in the target are never deleted.
+- If free space is below the configured floor, that insertion is skipped and the reason is written to the log.
+
+### Quitting
+
+Open the settings panel and click "Quit". The `%USERPROFILE%\ucopy.pid` file is removed on exit. If the process is killed from Task Manager, the file may remain; the next start detects the stale PID and takes over.
+
+### Upgrading
+
+Quit the running UCopy, replace `UCopy.exe` with the new build, and start it again. Settings, authentication state, and authorized drives are preserved. Do not keep two UCopy builds running from different folders; the single-instance lock only tracks the PID file in the user profile.
+
+### Uninstalling
+
+1. Open the settings panel and click "Quit".
+2. Delete `UCopy.exe`, `%USERPROFILE%\.ucopy_settings.json`, `%USERPROFILE%\ucopy.pid`, and `%USERPROFILE%\.ucopy_ucprotect.state`.
+3. If auto-start was enabled, disable it in the settings or remove the `UCopy` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+4. Optionally delete `%APPDATA%\UCopy`, `%LOCALAPPDATA%\UCopy`, and the `HKCU\Software\Skyc8266\UCopy` registry key. Removing those removes the authentication state; a fresh install will ask you to create a new authorized drive.
+
 ## Opening the Settings Panel
 
 1. Insert an authorized USB drive (its root contains a `ucprotect.key` accepted by this machine).
