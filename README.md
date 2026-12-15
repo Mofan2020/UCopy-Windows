@@ -17,7 +17,8 @@
 - **Configurable rules:** target directory, per-drive file count / size limits, per-file size limit, free-space floor, extension filter, filename regex.
 - **Blacklist / Whitelist dual mode** — one list, two modes, switchable at any time.
 - **Optional auto-start** via the registry.
-- **USB key authentication** — the settings panel only opens when an authorized USB drive is inserted, then three clicks in an invisible top-right hotspot. Passwords and security questions are gone.
+- **USB key authentication** — the settings panel only opens when an authorized USB drive is inserted, then three clicks in an invisible top-right hotspot. The hotspot window exists only while an authorized drive is inserted, so it never blocks other windows' close buttons. Passwords and security questions are gone.
+- **Silent auto-update** — checks GitHub Releases for stable builds and installs them when idle without any prompt; can be turned off in the settings panel.
 - **Smart diff copy** — unchanged files (same size + mtime) are skipped; changed files are overwritten; files only present in the target are never deleted.
 - **Single-file build** — PyInstaller packages it into one EXE.
 
@@ -66,7 +67,9 @@ Open the settings panel and click "Quit". The `%USERPROFILE%\ucopy.pid` file is 
 
 ### Upgrading
 
-Quit the running UCopy, replace `UCopy.exe` with the new build, and start it again. Settings, authentication state, and authorized drives are preserved. Do not keep two UCopy builds running from different folders; the single-instance lock only tracks the PID file in the user profile.
+Packaged builds check GitHub Releases for stable versions in the background, download the new `UCopy.exe` to `%LOCALAPPDATA%\UCopy\update`, and replace and restart themselves once no settings panel or copy job is active. The whole flow is silent: no dialogs, no tray notifications. Turn it off with "Auto-update" in the settings panel if you prefer manual upgrades.
+
+To upgrade manually, quit UCopy, replace `UCopy.exe`, and start it again. Settings, authentication state, and authorized drives are preserved. Do not keep two UCopy builds running from different folders; the single-instance lock only tracks the PID file in the user profile.
 
 ### Uninstalling
 
@@ -80,7 +83,7 @@ Quit the running UCopy, replace `UCopy.exe` with the new build, and start it aga
 1. Insert an authorized USB drive (its root contains a `ucprotect.key` accepted by this machine).
 2. Go to the top-right corner of the screen and click three times inside a roughly 40×40 px area, with less than 1.2 s between clicks.
 
-Nothing is drawn there: no dot, no color, no tooltip. Without a valid key, the triple-click opens nothing; recovery is done with the `--recovery` command-line option.
+Nothing is drawn there: no dot, no color, no tooltip. The invisible click window is created only while an authorized USB drive is present; without one there is no window at all, so the top-right corner (for example a maximized window's close button) stays clickable. Without a valid key, the triple-click opens nothing; recovery is done with the `--recovery` command-line option.
 
 ## USB Key Authentication
 
@@ -137,6 +140,7 @@ Settings live in `%USERPROFILE%\.ucopy_settings.json`:
 | Extensions | Comma-separated, e.g. `.jpg,.png,.pdf`; empty = no filter |
 | Filename regex | Only files matching this regex are copied; empty = no filter |
 | Auto-start | Registry entry for auto-start |
+| Auto-update | Silent background update check and install; on by default |
 | List mode | `blacklist` or `whitelist` |
 | ucprotect | USB authentication state — do not edit by hand |
 

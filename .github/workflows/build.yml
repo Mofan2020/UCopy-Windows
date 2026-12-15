@@ -37,7 +37,7 @@ jobs:
 
       - name: Build with PyInstaller
         run: |
-          pyinstaller --onefile --windowed --name UCopy --icon assets/blank.ico --hidden-import ucopy_auth_ui --hidden-import ucprotect ucopy.py
+          pyinstaller --onefile --windowed --name UCopy --icon assets/blank.ico --hidden-import ucopy_auth_ui --hidden-import ucprotect --hidden-import ucopy_update ucopy.py
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

@@ -4,9 +4,10 @@
 
 - **是什么**：Windows 的 U 盘复制工具。复制文件 + 设置面板需要「认证 U 盘 + 右上角
   不可见热区三击」才能打开 + 可选把文件同步到自建服务器。
-- **状态**：2026-12-07 恢复开发（仓库取消归档）。
+- **状态**：2026-12-07 恢复开发（仓库取消归档）；v1.9.0 起支持静默自动更新。
 - **UI 硬规则**：右上角不显示任何内容（没有圆点、颜色、提示），只保留一片不可见点击区域；
-  除认证与设置窗口外，程序不做主动性反馈（不弹窗、不托盘通知、不主动弹日志）。
+  该置顶窗口只在插着有效认证 U 盘时存在，没有有效认证 U 盘时不创建，不能遮挡屏幕右上角
+  其它窗口的按钮；除认证与设置窗口外，程序不做主动性反馈（不弹窗、不托盘通知、不主动弹日志）。
 - **测试**：`/usr/bin/python3 .selftest.py`（ServBay 的 Python 3.13 没编 `_tkinter`，
   `.selftest.py` 要 mock tkinter 导入链，只有系统 Python 能跑）。
 
@@ -33,9 +34,80 @@ Keychain / 机器绑定）。配置文件同步会剥掉 `security.*` 与整个 
 
 ### 下面这些版本记录是逐版的
 
-v1.8.3 增加 --help 与单实例锁。v1.8.2 把备份码入口移到命令行。v1.8.1 只修发布
-流水线。v1.8.0 是本次恢复开发的内容。v1.7.7 → v1.7.1 是远程模式那条线；
-v1.4.2 / v1.4.3 / v1.5.0 在 [notes-history.md](notes-history.md)。
+v1.9.0 增加热区门控、静默自动更新与复制失败静默。v1.8.3 增加 --help 与单实例锁。
+v1.8.2 把备份码入口移到命令行。v1.8.1 只修发布流水线。v1.8.0 是本次恢复开发的内容。
+v1.7.7 → v1.7.1 是远程模式那条线；v1.4.2 / v1.4.3 / v1.5.0 在
+[notes-history.md](notes-history.md)。
+
+---
+
+## v1.9.0 — 热区门控、静默自动更新、复制失败静默
+
+### 需求
+
+1. 没有插入有效认证 U 盘时，右上角不能存在遮罩窗口：之前那块 40×40 的置顶窗口虽然
+   看不见，但会吃掉屏幕右上角的鼠标事件，最大化窗口的关闭按钮点不到。没插有效认证
+   U 盘时不要创建这块窗口。
+2. 增加自动更新（可选开关）。检测到更新时不允许主动提示，安装更新时也不得出现任何
+   主动提示。
+3. 拷贝失败或被拷贝的文件损坏时不要弹出任何错误提示，Windows 系统提示也尽量关闭。
+
+### 实现
+
+- **热区门控**：`UCopyApp` 启动后台监控线程，每 1.5 秒用
+  `ucprotect.find_keys()` 判定是否有有效认证 U 盘，状态变化经 `queue.Queue` 交给主线程
+  `_apply_hot_corner_state()`；只有为真时才 `create_hot_corner()`，拔出后立即
+  `destroy()`。`run()` 不再无条件创建热区，而是先 `_restore_auth_state()` 再
+  `start_hot_corner_monitor()`。热区窗口只在主线程创建/销毁。
+- **自动更新**：新增 `ucopy_update.py`。
+  - 版本常量 `ucopy.APP_VERSION = "1.9.0"`。
+  - `AutoUpdater` 后台线程启动 30 秒后首次检查，此后每 6 小时一次；只用
+    `https://api.github.com/repos/Mofan2020/UCopy-Windows/releases/latest`，
+    忽略 draft / prerelease，只接受 `tag_name` 高于当前版本、资产名 `UCopy.exe` 的
+    正式版。请求带 `User-Agent` 与 `Accept: application/vnd.github+json`。
+  - 下载到 `%LOCALAPPDATA%\UCopy\update\UCopy.exe`（可被 `UCOPY_UPDATE_DIR` 覆盖），
+    校验资产 `size`、`digest`（`sha256:`）与 PE 头 `MZ`，失败删除 `.part`。
+  - 主线程每秒轮询待安装任务；设置面板打开或复制任务运行中时延后，空闲后用隐藏的
+    PowerShell（`-EncodedCommand`，`CREATE_NO_WINDOW` + `STARTF_USESHOWWINDOW` +
+    `SW_HIDE`）等待旧 PID 退出、重试 `Copy-Item` 覆盖 exe 并 `Start-Process` 重启，
+    当前进程调用 `quit_app()` 退出并清理 PID 文件。开发模式（`sys.frozen` 为假）跳过。
+  - 配置新增 `auto_update`（默认 `True`），设置面板基本设置里增加复选框与当前版本号；
+    `pull_remote_config()` 保留本机 `auto_update` 偏好。
+  - 整个模块不引用 tkinter / messagebox，全程只写日志。
+- **静默错误**：新增 `suppress_system_error_dialogs()`，在 `__main__` 入口、`copy_job`
+  线程起始处调用，Win32 `SetErrorMode` / `SetThreadErrorMode` 设置
+  `SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX`，
+  并声明 `argtypes/restype`；新增 `install_silent_exception_handlers()` 覆盖
+  `sys.excepthook` 与 `threading.excepthook`，Tk 的 `root.report_callback_exception`
+  指向 `_on_tk_exception`，都只记日志。`copy_drive()` 逐文件 try/except 只写日志并
+  清理 `.ucopy` 临时文件，不调用任何 messagebox。
+
+### 测试
+
+- `.selftest.py` 第 20 节：`run()` 不再直接创建热区；`_apply_hot_corner_state()` 在
+  false/true/false 切换下只创建一次、销毁后置空；`has_valid_auth_drive()` 在未认证、
+  已认证无 U 盘、插着有效 U 盘三种情况下返回值；`auto_update` 默认值与显式 false。
+- 第 21 节：版本号解析与比较、`select_update()` 忽略 draft/prerelease/同版本/非目标资产、
+  `check_for_update()` 带非默认 UA、下载校验 size/sha256/PE 头并清理 `.part`、
+  `AutoUpdater.check_once()` 与 `take_pending()`、配置关闭开关、模块与安装路径不含弹窗、
+  PowerShell 编码命令与隐藏标志、脚本转义单引号。
+- 第 22 节：错误模式常量、`SetErrorMode` / `SetThreadErrorMode` 与 argtypes 声明、
+  `copy_drive`/`copy_job` 不含 messagebox、入口调用顺序、静默异常钩子可安装且不抛异常。
+
+### 已知未验
+
+- 本机是 macOS：Windows 真机上的热区置顶窗口按 U 盘插拔创建/销毁、PowerShell 隐藏
+  替换 exe 并重启、`SetErrorMode` 对损坏 U 盘系统弹窗的抑制均未在 Windows 上实际点过；
+  本机只验证了纯逻辑、文件下载校验与源码守卫。
+- 自动更新需要 GitHub 能连通；不处理企业代理或需要认证的 GitHub 访问。
+- 若 UCopy.exe 放在无写权限目录（如 Program Files），隐藏替换会失败并只写日志，不会
+  尝试提权（提权会弹 UAC，与静默要求冲突）。
+
+### 不动的边界
+
+- 认证模型、冗余存储、备份码与 `--recovery` 流程未改。
+- 远程模式与服务器端未改（只保留本机 `auto_update` 字段不被配置拉取覆盖）。
+- 热区三击的计数与 40×40 尺寸、1% 不透明度保持不变。
 
 ---
 

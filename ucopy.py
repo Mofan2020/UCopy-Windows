@@ -24,6 +24,7 @@ import win32gui_struct
 import pythoncom
 
 import ucprotect
+import ucopy_update
 remote_client = None
 REMOTE_CLIENT_AVAILABLE = False
 try:
@@ -34,6 +35,7 @@ except ImportError:
     pass
 
 # ---------- 全局配置 ----------
+APP_VERSION = "1.9.0"
 CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".ucopy_settings.json")
 
 DEFAULT_CONFIG = {
@@ -45,6 +47,9 @@ DEFAULT_CONFIG = {
     "extensions": "",
     "regex_pattern": "",
     "auto_start": False,
+    # 静默自动更新：定期检查 GitHub Releases 的正式版，下载后在空闲时替换并重启。
+    # 不弹任何提示；设置面板里可以关掉。
+    "auto_update": True,
     # 名单模式二选一：
     #   "blacklist"  黑名单模式 —— 只有在名单里的 U 盘才跳过复制
     #   "whitelist"  白名单模式 —— 只有在名单里的 U 盘才复制
@@ -169,6 +174,62 @@ def show_help():
         root.withdraw()
         messagebox.showinfo("UCopy 帮助", HELP_TEXT)
         root.destroy()
+    except Exception:
+        pass
+
+
+# ---------- 静默：抑制系统/未捕获异常弹窗 ----------
+SEM_FAILCRITICALERRORS = 0x0001
+SEM_NOGPFAULTERRORBOX = 0x0002
+SEM_NOOPENFILEERRORBOX = 0x8000
+
+
+def suppress_system_error_dialogs():
+    """禁止 Windows 为 UCopy 弹出系统级 I/O / 严重错误对话框。
+
+    访问损坏的 U 盘文件、设备掉线、读盘失败时，Windows 默认可能为进程弹出
+    「驱动器有问题」「请插入磁盘」之类的系统模态框。SEM_FAILCRITICALERRORS
+    让这些 I/O 失败直接返回错误码，SEM_NOGPFAULTERRORBOX 禁止崩溃对话框，
+    SEM_NOOPENFILEERRORBOX 禁止找不到文件时的系统提示。
+    """
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.SetErrorMode.argtypes = [ctypes.c_uint]
+        k32.SetErrorMode.restype = ctypes.c_uint
+        flags = (SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX
+                 | SEM_NOOPENFILEERRORBOX)
+        k32.SetErrorMode(flags)
+        try:
+            k32.SetThreadErrorMode.argtypes = [
+                ctypes.c_uint, ctypes.POINTER(ctypes.c_uint)]
+            k32.SetThreadErrorMode.restype = ctypes.c_bool
+            previous = ctypes.c_uint(0)
+            k32.SetThreadErrorMode(flags, ctypes.byref(previous))
+        except Exception:
+            pass
+        return True
+    except Exception:
+        return False
+
+
+def install_silent_exception_handlers():
+    """未捕获异常只写日志，不让解释器/打包器弹错误框。"""
+    def _log_exception(exc_type, exc, tb):
+        try:
+            logging.getLogger("UCopy").error(
+                "未捕获异常", exc_info=(exc_type, exc, tb))
+        except Exception:
+            pass
+
+    def _thread_excepthook(args):
+        _log_exception(args.exc_type, args.exc_value, args.exc_traceback)
+
+    sys.excepthook = _log_exception
+    try:
+        threading.excepthook = _thread_excepthook
     except Exception:
         pass
 
@@ -412,6 +473,8 @@ def get_config():
                 )
         # 名单模式归一化
         cfg["device_list_mode"] = normalize_list_mode(cfg.get("device_list_mode"))
+        # 自动更新开关：旧配置没有这个键时默认开启
+        cfg["auto_update"] = bool(cfg.get("auto_update", True))
         # 已移除的功能从旧配置里清掉：占用指示灯参数、密码/密保段
         for legacy_key in ("indicator_slowdown", "indicator_active_interval",
                            "indicator_idle_interval"):
@@ -1413,6 +1476,10 @@ class UCopyApp:
         self._last_open_ts = 0.0  # 打开设置面板的防抖时间戳
         self.job_lock = threading.Lock()
         self.current_jobs = {}
+        self._hot_corner_thread = None
+        self._hot_corner_stop = threading.Event()
+        self._hot_corner_state = queue.Queue()
+        self.auto_updater = None
         # 远程模式（v1.5.0+）：后台线程从队列拿任务上传
         self.remote_uploader = RemoteUploader(self)
         self._init_remote_from_config()
@@ -1420,6 +1487,7 @@ class UCopyApp:
         self.root = tk.Tk()
         self.root.withdraw()
         self.root.title("UCopy")
+        self.root.report_callback_exception = self._on_tk_exception
 
         set_auto_start(self.config.get("auto_start", False))
 
@@ -1439,9 +1507,83 @@ class UCopyApp:
     def init_logger(self):
         target = self.config.get("target_folder", "")
         self.logger = setup_logger(target)
-        self.logger.info("UCopy 启动")
+        self.logger.info(f"UCopy 启动 v{APP_VERSION}")
         self.logger.debug(f"配置文件路径: {CONFIG_PATH}")
         self.logger.debug(f"目标目录: {target if target else '未设置'}")
+
+    def _on_tk_exception(self, exc, val, tb):
+        """Tk 回调异常只写日志（PyInstaller windowed 下不弹任何框）。"""
+        try:
+            self.logger.error("界面回调异常", exc_info=(exc, val, tb))
+        except Exception:
+            pass
+
+    # ---------- 自动更新（静默） ----------
+
+    def start_auto_update(self):
+        """启动后台更新检查；仅打包后的 exe 才真正替换自身。"""
+        if not getattr(sys, "frozen", False):
+            return
+        try:
+            ucopy_update.cleanup_update_artifacts()
+            self.auto_updater = ucopy_update.AutoUpdater(
+                self, APP_VERSION, logger=self.logger)
+            self.auto_updater.start()
+        except Exception as e:
+            self.auto_updater = None
+            try:
+                self.logger.warning(f"自动更新启动失败: {e}")
+            except Exception:
+                pass
+            return
+        self._schedule_update_poll()
+
+    def _schedule_update_poll(self):
+        try:
+            self.root.after(1000, self._poll_auto_update)
+        except Exception:
+            pass
+
+    def _copy_jobs_running(self):
+        try:
+            with self.job_lock:
+                return any(t.is_alive() for t in self.current_jobs.values())
+        except Exception:
+            return False
+
+    def _poll_auto_update(self):
+        try:
+            updater = self.auto_updater
+            if (updater is not None and updater.pending is not None
+                    and not self.panel_open and not self._copy_jobs_running()):
+                pending = updater.take_pending()
+                if pending:
+                    self._install_update_now(pending)
+                    return
+        except Exception as e:
+            try:
+                self.logger.warning(f"自动更新安装检查失败: {e}")
+            except Exception:
+                pass
+        self._schedule_update_poll()
+
+    def _install_update_now(self, pending):
+        """静默安装：启动隐藏的替换脚本后退出当前进程。"""
+        new_exe = pending.get("path")
+        try:
+            self.logger.info(f"自动更新：安装 {pending.get('tag')} 并重启")
+        except Exception:
+            pass
+        try:
+            ucopy_update.launch_install_helper(sys.executable, new_exe,
+                                               os.getpid())
+        except Exception as e:
+            try:
+                self.logger.warning(f"自动更新：启动安装进程失败: {e}")
+            except Exception:
+                pass
+            return
+        self.quit_app()
 
     # ---------- U 盘认证 ----------
 
@@ -1547,6 +1689,7 @@ class UCopyApp:
             t.start()
 
     def copy_job(self, drive_letter):
+        suppress_system_error_dialogs()
         logger = self.logger or logging.getLogger("UCopy")
 
         def _on_copied(dest_file, size, mtime):
@@ -1583,6 +1726,65 @@ class UCopyApp:
     def create_hot_corner(self):
         """在屏幕右上角放一小片不可见的点击区域（连续点击三次触发认证）。"""
         self.hot_corner = HotCorner(self.root, on_activate=self.show_settings)
+
+    # ---------- 右上角热区：只在插着有效认证 U 盘时存在 ----------
+    # 没有有效认证 U 盘时绝不创建那扇 40×40 的置顶窗口，否则它会挡住
+    # 屏幕右上角（最大化窗口的关闭按钮所在位置）的鼠标点击。
+
+    HOT_CORNER_POLL_SECONDS = 1.5
+
+    def has_valid_auth_drive(self):
+        """当前是否插着有效的认证 U 盘。"""
+        try:
+            if not self.has_auth():
+                return False
+            hits, _failures = ucprotect.find_keys(self.auth_state())
+            return bool(hits)
+        except Exception:
+            return False
+
+    def _apply_hot_corner_state(self, present):
+        if present:
+            if self.hot_corner is None:
+                self.create_hot_corner()
+        elif self.hot_corner is not None:
+            self.hot_corner.destroy()
+            self.hot_corner = None
+
+    def _hot_corner_monitor_loop(self):
+        """后台线程扫描 U 盘；结果排队给主线程，Tk 只在主线程操作。"""
+        last = None
+        while not self._hot_corner_stop.is_set():
+            present = self.has_valid_auth_drive()
+            if present != last:
+                self._hot_corner_state.put(present)
+                last = present
+            self._hot_corner_stop.wait(self.HOT_CORNER_POLL_SECONDS)
+
+    def _poll_hot_corner_state(self):
+        try:
+            while True:
+                self._apply_hot_corner_state(self._hot_corner_state.get_nowait())
+        except queue.Empty:
+            pass
+        if not self._hot_corner_stop.is_set():
+            try:
+                self.root.after(200, self._poll_hot_corner_state)
+            except Exception:
+                pass
+
+    def start_hot_corner_monitor(self):
+        if self._hot_corner_thread is not None and self._hot_corner_thread.is_alive():
+            return
+        self._hot_corner_stop.clear()
+        self._hot_corner_thread = threading.Thread(
+            target=self._hot_corner_monitor_loop, daemon=True,
+            name="UCopyHotCornerMonitor")
+        self._hot_corner_thread.start()
+        self._poll_hot_corner_state()
+
+    def stop_hot_corner_monitor(self):
+        self._hot_corner_stop.set()
 
     # ---------- 打开设置 ----------
 
@@ -1690,6 +1892,12 @@ class UCopyApp:
             self.remote_uploader.stop()
         except Exception:
             pass
+        try:
+            if self.auto_updater is not None:
+                self.auto_updater.stop()
+        except Exception:
+            pass
+        self.stop_hot_corner_monitor()
         self.stop_monitor()
         if self.hot_corner:
             self.hot_corner.destroy()
@@ -1700,9 +1908,10 @@ class UCopyApp:
 
     def run(self):
         self.init_logger()
-        self.create_hot_corner()
-        self.start_monitor()
         self._restore_auth_state()
+        self.start_hot_corner_monitor()
+        self.start_monitor()
+        self.start_auto_update()
         # 没有认证就自动引导创建；已有认证不打扰，插入 U 盘后连点三次即可
         if not self.has_auth():
             self.root.after(500, self.show_settings)
@@ -1914,6 +2123,15 @@ class SettingsWindow:
         ttk.Checkbutton(frame_basic, text="开机自动启动",
                         variable=self.auto_var).grid(
             row=7, column=0, columnspan=2, sticky="w", padx=5, pady=5)
+
+        self.update_var = tk.BooleanVar(
+            value=bool(cfg.get("auto_update", True)))
+        ttk.Checkbutton(frame_basic, text="自动更新（静默安装，不提示）",
+                        variable=self.update_var).grid(
+            row=8, column=0, columnspan=2, sticky="w", padx=5, pady=(0, 5))
+        ttk.Label(frame_basic, text=f"当前版本 v{APP_VERSION}",
+                  foreground="#888").grid(
+            row=8, column=2, sticky="e", padx=5)
 
         # ---- 名单模式（黑名单 / 白名单，二选一）----
         frame_list = ttk.LabelFrame(parent, text="U盘名单", padding=5)
@@ -2510,6 +2728,9 @@ class SettingsWindow:
             new_cfg = {**remote_cfg, "ucprotect": local_auth}
             # 不要覆盖 remote 段（server_url / enabled / 等是本地的）
             new_cfg["remote"] = self.app.config.get("remote", {})
+            # 自动更新开关是本机偏好，不随服务器配置覆盖
+            new_cfg["auto_update"] = bool(
+                self.app.config.get("auto_update", True))
             self.app.config = new_cfg
             save_config(self.app.config)
             self.app.remote_uploader.configure(
@@ -2664,6 +2885,7 @@ class SettingsWindow:
             "extensions": self.ext_var.get().strip(),
             "regex_pattern": self.regex_var.get().strip(),
             "auto_start": self.auto_var.get(),
+            "auto_update": bool(self.update_var.get()),
             "device_list_mode": normalize_list_mode(self.list_mode_var.get()),
         }
         save_config(cfg)
@@ -2681,6 +2903,8 @@ class SettingsWindow:
                 self.on_close_cb()
 
 if __name__ == "__main__":
+    suppress_system_error_dialogs()
+    install_silent_exception_handlers()
     try:
         _action, _recovery_code = parse_cli(sys.argv[1:])
     except ValueError as e:
