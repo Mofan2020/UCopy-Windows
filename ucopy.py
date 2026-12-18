@@ -16,6 +16,11 @@ from copy import deepcopy
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
+try:
+    import winreg
+except ImportError:  # 非 Windows（本地自测在 macOS 上跑）
+    winreg = None
+
 import win32api
 import win32con
 import win32file
@@ -35,7 +40,7 @@ except ImportError:
     pass
 
 # ---------- 全局配置 ----------
-APP_VERSION = "1.9.0"
+APP_VERSION = "1.9.1"
 CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".ucopy_settings.json")
 
 DEFAULT_CONFIG = {
@@ -146,15 +151,24 @@ HELP_TEXT = """UCopy - Windows U 盘自动复制工具
 
 
 def parse_cli(argv):
-    """解析命令行。返回 ("run" | "help" | "recovery", 备份码或 None)。"""
-    args = list(argv or [])
+    """解析命令行。返回 ("run" | "help" | "recovery", 备份码或 None)。
+
+    旧版开机启动项带过 `autostart` 参数，新版本必须静默接受；其它无法识别的
+    参数也一律忽略、按正常启动处理。这条路径不能弹任何提示窗口（开机自启时
+    没有人在屏幕前看着），也不因为参数错误而阻止程序运行。
+    """
+    args = [str(a) for a in (argv or [])]
+    legacy_noop = {"autostart", "--autostart", "-autostart", "/autostart"}
+    args = [a for a in args if a.strip().lower() not in legacy_noop]
     if "-h" in args or "--help" in args:
         return "help", None
-    code = parse_recovery_code(args)
+    try:
+        code = parse_recovery_code(args)
+    except ValueError:
+        # 不完整的 --recovery 参数静默按正常启动处理，不弹参数错误窗口
+        code = None
     if code is not None:
         return "recovery", code
-    if args:
-        raise ValueError(f"未知参数: {' '.join(args)}\n\n{HELP_TEXT}")
     return "run", None
 
 
@@ -770,24 +784,85 @@ def _http_insecure_warning(parent, server_url: str) -> bool:
     return result["ok"]
 
 
-def set_auto_start(enable):
-    key = win32api.RegOpenKey(
-        win32con.HKEY_CURRENT_USER,
-        r"Software\Microsoft\Windows\CurrentVersion\Run",
-        0, win32con.KEY_SET_VALUE
-    )
-    if enable:
-        if getattr(sys, 'frozen', False):
-            exe_path = sys.executable
-        else:
-            exe_path = f'"{sys.executable}" "{os.path.abspath(sys.argv[0])}"'
-        win32api.RegSetValueEx(key, "UCopy", 0, win32con.REG_SZ, exe_path)
-    else:
+AUTOSTART_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+AUTOSTART_APPROVED_KEYS = (
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run",
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run32",
+)
+AUTOSTART_VALUE_NAME = "UCopy"
+
+
+def autostart_command(frozen=None, executable=None, script=None):
+    """开机自启动命令。冻结的 exe 路径带空格时必须整体加引号。"""
+    if frozen is None:
+        frozen = bool(getattr(sys, "frozen", False))
+    exe = executable or sys.executable
+    if frozen:
+        return f'"{os.path.abspath(exe)}"'
+    script_path = script or os.path.abspath(sys.argv[0])
+    return f'"{exe}" "{script_path}"'
+
+
+def startup_approved_is_disabled(blob):
+    """StartupApproved 二进制的首字节为奇数（0x03）表示被任务管理器禁用。"""
+    if not blob:
+        return False
+    return (int(blob[0]) & 0x01) == 0x01
+
+
+def _clear_startup_approved():
+    """清掉任务管理器「已禁用」标记，恢复该启动项为启用状态。"""
+    if winreg is None:
+        return False
+    cleared = False
+    for path in AUTOSTART_APPROVED_KEYS:
         try:
-            win32api.RegDeleteValue(key, "UCopy")
-        except:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path, 0,
+                                winreg.KEY_SET_VALUE) as key:
+                winreg.DeleteValue(key, AUTOSTART_VALUE_NAME)
+                cleared = True
+        except FileNotFoundError:
             pass
-    win32api.RegCloseKey(key)
+        except OSError:
+            pass
+    return cleared
+
+
+def _delete_autostart_run_value():
+    if winreg is None:
+        return False
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_RUN_KEY, 0,
+                            winreg.KEY_SET_VALUE) as key:
+            winreg.DeleteValue(key, AUTOSTART_VALUE_NAME)
+            return True
+    except (FileNotFoundError, OSError):
+        return False
+
+
+def set_auto_start(enable):
+    """写入/更新开机自启动项。
+
+    开启时每次都把 Run 值改写成当前 exe 的标准命令（修复旧路径、旧的
+    autostart 参数、缺失值），并删除 StartupApproved 的禁用标记让启动项
+    重新启用；关闭时同时删除 Run 值与禁用标记。任何失败都静默忽略。
+    """
+    if winreg is None:
+        return False
+    if enable:
+        try:
+            with winreg.CreateKeyEx(
+                    winreg.HKEY_CURRENT_USER, AUTOSTART_RUN_KEY, 0,
+                    winreg.KEY_SET_VALUE) as key:
+                winreg.SetValueEx(key, AUTOSTART_VALUE_NAME, 0,
+                                  winreg.REG_SZ, autostart_command())
+        except OSError:
+            pass
+        _clear_startup_approved()
+        return True
+    _delete_autostart_run_value()
+    _clear_startup_approved()
+    return True
 
 def get_drive_info(drive_letter):
     """
@@ -2907,12 +2982,9 @@ if __name__ == "__main__":
     install_silent_exception_handlers()
     try:
         _action, _recovery_code = parse_cli(sys.argv[1:])
-    except ValueError as e:
-        _root = tk.Tk()
-        _root.withdraw()
-        messagebox.showerror("参数错误", str(e))
-        _root.destroy()
-        sys.exit(2)
+    except Exception:
+        # 参数解析永不弹窗、永不阻止启动（旧启动项的 autostart 等参数会被忽略）
+        _action, _recovery_code = "run", None
 
     if _action == "help":
         show_help()

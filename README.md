@@ -16,7 +16,7 @@
 - **Silent background copy** — Preserves the original directory structure; creates `<label>_<serial>` subfolders per drive.
 - **Configurable rules:** target directory, per-drive file count / size limits, per-file size limit, free-space floor, extension filter, filename regex.
 - **Blacklist / Whitelist dual mode** — one list, two modes, switchable at any time.
-- **Optional auto-start** via the registry.
+- **Optional auto-start** via the registry; every launch rewrites stale paths or old arguments and re-enables an entry disabled in Task Manager.
 - **USB key authentication** — the settings panel only opens when an authorized USB drive is inserted, then three clicks in an invisible top-right hotspot. The hotspot window exists only while an authorized drive is inserted, so it never blocks other windows' close buttons. Passwords and security questions are gone.
 - **Silent auto-update** — checks GitHub Releases for stable builds and installs them when idle without any prompt; can be turned off in the settings panel.
 - **Smart diff copy** — unchanged files (same size + mtime) are skipped; changed files are overwritten; files only present in the target are never deleted.
@@ -40,6 +40,9 @@ Prebuilt `UCopy.exe` is available on the [Releases](https://github.com/Mofan2020
 | none | Normal background start |
 | `-h` / `--help` | Show help |
 | `--recovery <code>` | Disable authentication with the backup code and restart setup |
+| `autostart` (legacy) | Silently ignored; old startup entries used it and still launch normally |
+
+Unrecognized arguments are ignored silently and UCopy starts normally; argument parsing never opens an error dialog.
 
 UCopy is single-instance: every start checks `%USERPROFILE%\ucopy.pid`. If the PID in the file is alive and identified as UCopy, the new process exits; if the PID is dead, the file is corrupt, or the process is not UCopy, the file is treated as stale and replaced. The owner deletes the file on exit. Identification does not use the executable name: it first checks a mutex created by the program, then falls back to the executable path or a content hash, so renaming the EXE still works.
 
