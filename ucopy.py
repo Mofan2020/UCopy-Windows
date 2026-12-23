@@ -40,7 +40,7 @@ except ImportError:
     pass
 
 # ---------- 全局配置 ----------
-APP_VERSION = "1.9.1"
+APP_VERSION = "1.9.2"
 CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".ucopy_settings.json")
 
 DEFAULT_CONFIG = {
@@ -2125,21 +2125,10 @@ class SettingsWindow:
                 pass
         self._outer_canvas.bind("<Configure>", _on_canvas_config, add="+")
 
-        # 鼠标滚轮（仅当 canvas 有焦点时）
-        def _on_wheel(event):
-            try:
-                if self._outer_canvas.winfo_height() < (
-                        self._scroll_frame.winfo_height()):
-                    self._outer_canvas.yview_scroll(
-                        int(-1 * (event.delta / 120)), "units")
-            except Exception:
-                pass
-        self._outer_canvas.bind("<Enter>",
-                                lambda e: self._outer_canvas.bind_all(
-                                    "<MouseWheel>", _on_wheel))
-        self._outer_canvas.bind("<Leave>",
-                                lambda e: self._outer_canvas.unbind_all(
-                                    "<MouseWheel>"))
+        # 鼠标滚轮：绑定在设置窗口（Toplevel 的 bindtag 覆盖其全部子控件），
+        # 按指针位置分派到 U 盘名单或外层面板，见 _dispatch_wheel。
+        self.win.bind("<MouseWheel>",
+                      self._on_window_mousewheel, add="+")
 
         # 真正承载子模块的 parent（从此处开始所有 grid 都进 _scroll_frame）
         parent = self._scroll_frame
@@ -2210,40 +2199,62 @@ class SettingsWindow:
 
         # ---- 名单模式（黑名单 / 白名单，二选一）----
         frame_list = ttk.LabelFrame(parent, text="U盘名单", padding=5)
-        frame_list.grid(row=1, column=0, columnspan=2, padx=5, pady=5, sticky="nsew")
+        frame_list.grid(row=1, column=0, columnspan=2, padx=5, pady=5, sticky="ew")
         frame_list.columnconfigure(0, weight=1)
-        frame_list.rowconfigure(1, weight=1)
 
         self.list_mode_var = tk.StringVar(
             value=normalize_list_mode(cfg.get("device_list_mode"))
         )
-        ttk.Label(frame_list, text="工作模式:").grid(row=0, column=0, sticky="w", padx=5, pady=2)
+        mode_row = ttk.Frame(frame_list)
+        mode_row.grid(row=0, column=0, sticky="ew", padx=5, pady=2)
+        ttk.Label(mode_row, text="工作模式:").pack(side=tk.LEFT)
         self.mode_combo = ttk.Combobox(
-            frame_list, textvariable=self.list_mode_var,
+            mode_row, textvariable=self.list_mode_var,
             values=["blacklist", "whitelist"], state="readonly", width=12
         )
-        self.mode_combo.grid(row=0, column=1, sticky="w", padx=5, pady=2)
+        self.mode_combo.pack(side=tk.LEFT, padx=5)
         self.mode_combo.bind("<<ComboboxSelected>>", self.on_mode_changed)
-        self.mode_hint_var = tk.StringVar()
-        ttk.Label(frame_list, textvariable=self.mode_hint_var,
-                  foreground="gray").grid(
-            row=0, column=2, sticky="w", padx=8)
 
-        # Listbox 拉伸：跟随窗口宽度
+        # 提示单独一行并按面板宽度换行，避免长提示挤压同行控件
+        self.mode_hint_var = tk.StringVar()
+        self.mode_hint_label = ttk.Label(
+            frame_list, textvariable=self.mode_hint_var,
+            foreground="gray", justify="left", anchor="w")
+        self.mode_hint_label.grid(row=1, column=0, sticky="ew", padx=5)
+
+        # 名单列表：Listbox + Scrollbar 放进独立子 frame，
+        # 记忆的 U 盘较多时用滚动条或鼠标滚轮查看全部条目
+        list_row = ttk.Frame(frame_list)
+        list_row.grid(row=2, column=0, sticky="nsew", padx=5, pady=5)
+        list_row.columnconfigure(0, weight=1)
+        list_row.rowconfigure(0, weight=1)
+        frame_list.rowconfigure(2, weight=1)
         self.device_listbox = tk.Listbox(
-            frame_list, height=6, selectmode=tk.MULTIPLE,
+            list_row, height=6, selectmode=tk.MULTIPLE,
             highlightthickness=1)
-        self.device_listbox.grid(row=1, column=0, columnspan=3, padx=5, pady=5,
-                                 sticky="nsew")
-        scrollbar = ttk.Scrollbar(frame_list, orient=tk.VERTICAL,
-                                  command=self.device_listbox.yview)
-        scrollbar.grid(row=1, column=3, sticky="ns", padx=(0, 5))
-        self.device_listbox.config(yscrollcommand=scrollbar.set)
+        self.device_listbox.grid(row=0, column=0, sticky="nsew")
+        self.device_scrollbar = ttk.Scrollbar(
+            list_row, orient=tk.VERTICAL, command=self.device_listbox.yview)
+        self.device_scrollbar.grid(row=0, column=1, sticky="ns")
+        self.device_listbox.config(yscrollcommand=self.device_scrollbar.set)
+        self.device_listbox.bind("<MouseWheel>",
+                                 self._on_device_list_mousewheel, add="+")
+        self.device_scrollbar.bind("<MouseWheel>",
+                                   self._on_device_list_mousewheel, add="+")
 
         btn_frame_black = ttk.Frame(frame_list)
-        btn_frame_black.grid(row=2, column=0, columnspan=4, pady=(2, 0))
+        btn_frame_black.grid(row=3, column=0, pady=(2, 0))
         self.toggle_btn = ttk.Button(btn_frame_black, command=self.toggle_listed)
         self.toggle_btn.pack(side=tk.LEFT, padx=5)
+
+        def _adjust_hint_wrap(event=None):
+            try:
+                w = frame_list.winfo_width()
+                if w > 50:
+                    self.mode_hint_label.configure(wraplength=max(200, w - 20))
+            except Exception:
+                pass
+        frame_list.bind("<Configure>", _adjust_hint_wrap, add="+")
 
         self.on_mode_changed()   # 初始化按钮文字与提示
 
@@ -2899,7 +2910,92 @@ class SettingsWindow:
         if folder:
             self.target_var.set(folder)
 
+    @staticmethod
+    def _wheel_steps(delta):
+        """把各平台滚轮 delta 归一成滚轮格数（正数向上，负数向下）。"""
+        try:
+            delta = float(delta)
+        except (TypeError, ValueError):
+            return 0
+        if delta == 0:
+            return 0
+        if abs(delta) >= 120:
+            steps = int(delta / 120)
+            return steps if steps != 0 else (1 if delta > 0 else -1)
+        return 1 if delta > 0 else -1
+
+    def _widget_in_window(self, widget):
+        try:
+            while widget is not None:
+                if widget is self.win:
+                    return True
+                widget = widget.master
+        except Exception:
+            pass
+        return False
+
+    def _is_in_device_list(self, widget):
+        try:
+            while widget is not None:
+                if widget is self.device_listbox or widget is self.device_scrollbar:
+                    return True
+                widget = widget.master
+        except Exception:
+            pass
+        return False
+
+    def _pointer_widget(self, event):
+        """取指针当前所在的控件（Windows 的 Tk 滚轮事件发给焦点控件而非指针控件）。"""
+        try:
+            widget = self.win.winfo_containing(event.x_root, event.y_root)
+            if widget is not None:
+                return widget
+        except Exception:
+            pass
+        return None
+
+    def _scroll_outer_canvas(self, units):
+        try:
+            if self._outer_canvas.winfo_height() < (
+                    self._scroll_frame.winfo_height()):
+                self._outer_canvas.yview_scroll(units, "units")
+        except Exception:
+            pass
+
+    def _dispatch_wheel(self, event):
+        """按指针位置分派滚轮：在名单区域内滚名单，其余位置滚外层面板。
+
+        Windows 的 Tk 8.6 把 <MouseWheel> 发给有焦点的控件而不是指针下的控件，
+        只靠 Listbox 自己的滚轮绑定会出现「鼠标放在名单上滚、动的是外层面板」
+        或者名单完全不滚。这里统一按指针位置处理，返回 break 防止同一次滚轮
+        被 Listbox 和 Canvas 各处理一次。
+        """
+        steps = self._wheel_steps(getattr(event, "delta", 0))
+        if not steps:
+            return "break"
+        widget = self._pointer_widget(event)
+        if widget is None:
+            return "break"
+        if self._is_in_device_list(widget):
+            try:
+                self.device_listbox.yview_scroll(-steps * 3, "units")
+            except Exception:
+                pass
+        elif self._widget_in_window(widget):
+            self._scroll_outer_canvas(-steps)
+        return "break"
+
+    def _on_device_list_mousewheel(self, event):
+        return self._dispatch_wheel(event)
+
+    def _on_window_mousewheel(self, event):
+        return self._dispatch_wheel(event)
+
     def refresh_device_list(self):
+        try:
+            top = self.device_listbox.yview()[0]
+        except Exception:
+            top = 0.0
         self.device_listbox.delete(0, tk.END)
         mode = normalize_list_mode(self.list_mode_var.get())
         noun = list_mode_noun(mode)
@@ -2912,6 +3008,11 @@ class SettingsWindow:
             else:
                 tag = "[会复制]" if mode == "blacklist" else "[不复制]"
             self.device_listbox.insert(tk.END, f"{label}  [{uid}]  {tag}")
+        try:
+            if top:
+                self.device_listbox.yview_moveto(top)
+        except Exception:
+            pass
 
     def toggle_listed(self):
         selected = self.device_listbox.curselection()
