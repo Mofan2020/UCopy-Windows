@@ -40,7 +40,7 @@ except ImportError:
     pass
 
 # ---------- 全局配置 ----------
-APP_VERSION = "1.9.2"
+APP_VERSION = "1.9.3"
 CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".ucopy_settings.json")
 
 DEFAULT_CONFIG = {
@@ -53,8 +53,9 @@ DEFAULT_CONFIG = {
     "regex_pattern": "",
     "auto_start": False,
     # 静默自动更新：定期检查 GitHub Releases 的正式版，下载后在空闲时替换并重启。
-    # 不弹任何提示；设置面板里可以关掉。
+    # 不弹任何提示；设置面板里可以关掉。检查间隔单位是分钟（5 ~ 10080）。
     "auto_update": True,
+    "auto_update_interval": 360,
     # 名单模式二选一：
     #   "blacklist"  黑名单模式 —— 只有在名单里的 U 盘才跳过复制
     #   "whitelist"  白名单模式 —— 只有在名单里的 U 盘才复制
@@ -489,6 +490,9 @@ def get_config():
         cfg["device_list_mode"] = normalize_list_mode(cfg.get("device_list_mode"))
         # 自动更新开关：旧配置没有这个键时默认开启
         cfg["auto_update"] = bool(cfg.get("auto_update", True))
+        # 自动更新检查间隔（分钟），非法值收敛到 5 ~ 10080
+        cfg["auto_update_interval"] = ucopy_update.normalize_interval_minutes(
+            cfg.get("auto_update_interval", ucopy_update.DEFAULT_INTERVAL_MINUTES))
         # 已移除的功能从旧配置里清掉：占用指示灯参数、密码/密保段
         for legacy_key in ("indicator_slowdown", "indicator_active_interval",
                            "indicator_idle_interval"):
@@ -2079,6 +2083,10 @@ class SettingsWindow:
     def __init__(self, master, app, on_close=None):
         self.app = app
         self.on_close_cb = on_close
+        self._closed = False
+        self._update_queue = queue.Queue()
+        self._update_poll_id = None
+        self._update_checking = False
         self.win = tk.Toplevel(master)
         self.win.title("UCopy 设置")
         # v1.7.1：允许拖拽改变尺寸（高 DPI / 小屏用户能调出完整 UI）
@@ -2197,6 +2205,44 @@ class SettingsWindow:
                   foreground="#888").grid(
             row=8, column=2, sticky="e", padx=5)
 
+        # v1.9.3: 自动检查间隔、上次检查时间与手动检查
+        ttk.Label(
+            frame_basic,
+            text=(f"检查间隔 (分钟，{ucopy_update.MIN_INTERVAL_MINUTES}~"
+                  f"{ucopy_update.MAX_INTERVAL_MINUTES}):"),
+        ).grid(row=9, column=0, sticky="w", padx=5, pady=2)
+        self.update_interval_var = tk.StringVar(
+            value=str(cfg.get("auto_update_interval",
+                              ucopy_update.DEFAULT_INTERVAL_MINUTES)))
+        ttk.Entry(frame_basic, textvariable=self.update_interval_var,
+                  width=8).grid(row=9, column=1, sticky="w", padx=5, pady=2)
+
+        ttk.Label(frame_basic, text="上次检查时间:").grid(
+            row=10, column=0, sticky="w", padx=5, pady=2)
+        self.last_check_var = tk.StringVar(value=self._last_check_text())
+        ttk.Label(frame_basic, textvariable=self.last_check_var,
+                  foreground="#555").grid(
+            row=10, column=1, sticky="w", padx=5, pady=2)
+        self.check_update_btn = ttk.Button(
+            frame_basic, text="立即检查", command=self.manual_check_update)
+        self.check_update_btn.grid(row=10, column=2, sticky="e", padx=5, pady=2)
+
+        self.update_status_var = tk.StringVar(value=self._initial_update_status())
+        self.update_status_label = ttk.Label(
+            frame_basic, textvariable=self.update_status_var,
+            foreground="#555", justify="left", anchor="w")
+        self.update_status_label.grid(
+            row=11, column=0, columnspan=3, sticky="ew", padx=5, pady=(0, 5))
+
+        def _adjust_update_status_wrap(event=None):
+            try:
+                w = frame_basic.winfo_width()
+                if w > 60:
+                    self.update_status_label.configure(wraplength=max(200, w - 20))
+            except Exception:
+                pass
+        frame_basic.bind("<Configure>", _adjust_update_status_wrap, add="+")
+
         # ---- 名单模式（黑名单 / 白名单，二选一）----
         frame_list = ttk.LabelFrame(parent, text="U盘名单", padding=5)
         frame_list.grid(row=1, column=0, columnspan=2, padx=5, pady=5, sticky="ew")
@@ -2279,7 +2325,111 @@ class SettingsWindow:
         ttk.Button(btn_frame, text="保存并隐藏", command=self.save_and_hide).pack(side=tk.LEFT, padx=5)
         ttk.Button(btn_frame, text="退出程序", command=self.app.quit_app).pack(side=tk.LEFT, padx=5)
 
+        self._start_update_poll()
         self.win.grab_set()
+
+    # ---------- 自动更新（手动检查 / 上次检查时间） ----------
+
+    def _last_check_text(self):
+        try:
+            ts = ucopy_update.get_last_check_time()
+        except Exception:
+            ts = ""
+        return ts if ts else "尚未检查"
+
+    def _initial_update_status(self):
+        try:
+            updater = getattr(self.app, "auto_updater", None)
+            pending = getattr(updater, "pending", None) if updater is not None else None
+            if pending:
+                return f"发现新版本 {pending.get('tag', '')}，已下载；关闭设置面板后自动安装"
+        except Exception:
+            pass
+        return ""
+
+    def _start_update_poll(self):
+        try:
+            self._update_poll_id = self.win.after(150, self._poll_update_queue)
+        except Exception:
+            self._update_poll_id = None
+
+    def _poll_update_queue(self):
+        if self._closed:
+            return
+        try:
+            while True:
+                message = self._update_queue.get_nowait()
+                self._handle_update_check_result(message)
+        except queue.Empty:
+            pass
+        except Exception:
+            pass
+        try:
+            self._update_poll_id = self.win.after(150, self._poll_update_queue)
+        except Exception:
+            self._update_poll_id = None
+
+    def manual_check_update(self):
+        """「立即检查」：后台线程检查；结果回到设置面板状态文字，不弹窗。"""
+        if self._update_checking:
+            return
+        self._update_checking = True
+        try:
+            self.check_update_btn.config(state="disabled")
+        except Exception:
+            pass
+        self.update_status_var.set("正在检查更新...")
+        updater = getattr(self.app, "auto_updater", None)
+
+        def worker():
+            try:
+                if updater is not None:
+                    result = updater.check_now()
+                    self._update_queue.put(("checked", result))
+                else:
+                    info = ucopy_update.check_for_update(APP_VERSION)
+                    ucopy_update.save_last_check_time()
+                    self._update_queue.put(("checked_no_installer", info))
+            except Exception as e:
+                try:
+                    if updater is None:
+                        ucopy_update.save_last_check_time()
+                    logger = getattr(self.app, "logger", None)
+                    if logger is not None:
+                        logger.warning(f"手动检查更新失败: {e}")
+                except Exception:
+                    pass
+                self._update_queue.put(("error", str(e)))
+
+        threading.Thread(target=worker, daemon=True,
+                         name="UCopyManualUpdateCheck").start()
+
+    def _handle_update_check_result(self, message):
+        kind = message[0]
+        updater = getattr(self.app, "auto_updater", None)
+        try:
+            self.check_update_btn.config(state="normal")
+        except Exception:
+            pass
+        self._update_checking = False
+        self.last_check_var.set(self._last_check_text())
+        if kind == "checked":
+            result = message[1]
+            if result:
+                tag = result.get("tag") or ""
+                self.update_status_var.set(
+                    f"发现新版本 {tag}，已下载；关闭设置面板后自动安装")
+            else:
+                self.update_status_var.set(f"已是最新版本（当前 v{APP_VERSION}）")
+        elif kind == "checked_no_installer":
+            info = message[1]
+            if info:
+                self.update_status_var.set(
+                    f"发现新版本 {info.get('tag', '')}（未自动下载安装）")
+            else:
+                self.update_status_var.set(f"已是最新版本（当前 v{APP_VERSION}）")
+        elif kind == "error":
+            self.update_status_var.set(f"检查失败：{message[1]}")
 
     # ---------- U 盘认证面板 ----------
 
@@ -2814,9 +2964,13 @@ class SettingsWindow:
             new_cfg = {**remote_cfg, "ucprotect": local_auth}
             # 不要覆盖 remote 段（server_url / enabled / 等是本地的）
             new_cfg["remote"] = self.app.config.get("remote", {})
-            # 自动更新开关是本机偏好，不随服务器配置覆盖
+            # 自动更新开关与检查间隔是本机偏好，不随服务器配置覆盖
             new_cfg["auto_update"] = bool(
                 self.app.config.get("auto_update", True))
+            new_cfg["auto_update_interval"] = (
+                ucopy_update.normalize_interval_minutes(
+                    self.app.config.get("auto_update_interval",
+                                        ucopy_update.DEFAULT_INTERVAL_MINUTES)))
             self.app.config = new_cfg
             save_config(self.app.config)
             self.app.remote_uploader.configure(
@@ -3038,6 +3192,12 @@ class SettingsWindow:
         if not target:
             messagebox.showerror("错误", "目标目录不能为空", parent=self.win)
             return
+        try:
+            interval_minutes = ucopy_update.parse_interval_minutes(
+                self.update_interval_var.get())
+        except ValueError as e:
+            messagebox.showerror("错误", str(e), parent=self.win)
+            return
         # 如果目标目录变更，需要更新日志路径
         old_target = self.app.config.get("target_folder", "")
         if target != old_target:
@@ -3062,16 +3222,30 @@ class SettingsWindow:
             "regex_pattern": self.regex_var.get().strip(),
             "auto_start": self.auto_var.get(),
             "auto_update": bool(self.update_var.get()),
+            "auto_update_interval": interval_minutes,
             "device_list_mode": normalize_list_mode(self.list_mode_var.get()),
         }
         save_config(cfg)
         self.app.config = cfg
+        try:
+            updater = getattr(self.app, "auto_updater", None)
+            if updater is not None:
+                updater.notify_config_changed()
+        except Exception:
+            pass
         set_auto_start(cfg["auto_start"])
         mode = cfg["device_list_mode"]
         self.app.logger.info(f"设置已保存（{LIST_MODE_LABELS[mode]}）")
         self.on_close()
 
     def on_close(self):
+        self._closed = True
+        if self._update_poll_id is not None:
+            try:
+                self.win.after_cancel(self._update_poll_id)
+            except Exception:
+                pass
+            self._update_poll_id = None
         try:
             self.win.destroy()
         finally:
